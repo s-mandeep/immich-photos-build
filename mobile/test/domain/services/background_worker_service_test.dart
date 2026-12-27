@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:drift/drift.dart' as drift;
@@ -10,11 +11,16 @@ import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/data/data_controller.dart';
 import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
+import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/background_worker.service.dart';
 import 'package:immich_mobile/domain/services/hash.service.dart';
 import 'package:immich_mobile/domain/services/local_sync.service.dart';
+import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/sync_stream.service.dart';
+import 'package:immich_mobile/domain/utils/v5_guard.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
+import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
+import 'package:immich_mobile/providers/infrastructure/platform.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/sync.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
 import 'package:immich_mobile/services/background_upload.service.dart';
@@ -32,10 +38,14 @@ class MockSyncStreamService extends Mock implements SyncStreamService {}
 
 class MockHashService extends Mock implements HashService {}
 
+class _Scheduler extends Mock implements BackgroundWorkerFgService {}
+
 void main() {
   late BackgroundWorkerBgService sut;
   late MockSyncStreamService mockRemoteSyncService;
   late MockBackgroundUploadService mockBackgroundUploadService;
+  late StoreService store;
+  late _Scheduler scheduler;
   late Drift db;
 
   setUpAll(() async {
@@ -52,7 +62,28 @@ void main() {
     await db.close();
   });
 
-  setUp(() {
+  setUp(() async {
+    store = await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
+    addTearDown(store.dispose);
+    final user = UserStub.admin;
+    const endpoint = 'fixture';
+    final checksum = base64Encode(List.filled(20, 1));
+    final proof =
+        V5Proof.fixture(
+          owner: user.id,
+          endpoint: endpoint,
+          local: 'card',
+          name: 'IMMICH-V5-TEST-00000000-0000-4000-8000-000000000005.png',
+          checksum: checksum,
+        ).uploaded((owner: user.id, id: 'remote', checksum: checksum, trashed: false, eligible: true)).finish(
+          V5Removal.removed,
+          (owner: user.id, id: 'remote', checksum: checksum, trashed: true, eligible: true),
+        );
+    await store.put(StoreKey.currentUser, user);
+    await store.put(StoreKey.serverEndpoint, endpoint);
+    await store.put(StoreKey.v5Proof, proof.encode());
+    scheduler = _Scheduler();
+    when(() => scheduler.enable()).thenAnswer((_) async {});
     final mockLocalSyncService = MockLocalSyncService();
     final mockHashService = MockHashService();
     final mockUserService = MockUserService();
@@ -73,6 +104,7 @@ void main() {
       dataController: MockDataController(),
       apiService: MockApiService(),
       overrides: [
+        backgroundWorkerFgServiceProvider.overrideWithValue(scheduler),
         localSyncServiceProvider.overrideWithValue(mockLocalSyncService),
         syncStreamServiceProvider.overrideWithValue(mockRemoteSyncService),
         hashServiceProvider.overrideWithValue(mockHashService),
@@ -84,6 +116,14 @@ void main() {
   });
 
   group('onIosUpload', () {
+    test('a delivered iOS job cannot run, resume or reschedule itself with only an old Backup preference', () async {
+      await store.delete(StoreKey.v5Proof);
+      await sut.onIosUpload(true, 20);
+      verifyZeroInteractions(scheduler);
+      verifyZeroInteractions(mockRemoteSyncService);
+      verifyZeroInteractions(mockBackgroundUploadService);
+    });
+
     test('lists a new batch only after the remote sync finished', () async {
       final remoteSync = Completer<bool>();
       when(() => mockRemoteSyncService.sync()).thenAnswer((_) => remoteSync.future);
@@ -94,6 +134,7 @@ void main() {
 
       remoteSync.complete(true);
       await upload;
+      verify(() => scheduler.enable()).called(1);
       verify(
         () => mockBackgroundUploadService.uploadBackupCandidates(UserStub.admin.id, skipIds: any(named: 'skipIds')),
       ).called(1);

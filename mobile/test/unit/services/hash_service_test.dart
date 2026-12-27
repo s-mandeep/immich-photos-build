@@ -155,7 +155,7 @@ void main() {
         expect(captured[asset1.id], 'asset1-hash');
       });
 
-      test('uses allowNetworkAccess based on album backup selection', () async {
+      test('neither selected nor excluded albums may download originals for hashing', () async {
         final selectedAlbum = LocalAlbumFactory.create(backupSelection: BackupSelection.selected);
         final nonSelectedAlbum = LocalAlbumFactory.create(id: 'album2', backupSelection: BackupSelection.excluded);
         final asset1 = LocalAssetFactory.create();
@@ -171,8 +171,9 @@ void main() {
 
         await sut.hashAssets();
 
-        verify(() => mocks.nativeApi.api.hashAssets([asset1.id], allowNetworkAccess: true)).called(1);
+        verify(() => mocks.nativeApi.api.hashAssets([asset1.id], allowNetworkAccess: false)).called(1);
         verify(() => mocks.nativeApi.api.hashAssets([asset2.id], allowNetworkAccess: false)).called(1);
+        verifyNever(() => mocks.nativeApi.api.hashAssets(any(), allowNetworkAccess: true));
       });
     });
   });

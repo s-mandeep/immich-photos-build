@@ -8,8 +8,9 @@ import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 class BackupToggleButton extends ConsumerStatefulWidget {
   final VoidCallback onStart;
   final VoidCallback onStop;
+  final bool enabled;
 
-  const BackupToggleButton({super.key, required this.onStart, required this.onStop});
+  const BackupToggleButton({super.key, required this.onStart, required this.onStop, this.enabled = true});
 
   @override
   ConsumerState<BackupToggleButton> createState() => BackupToggleButtonState();
@@ -40,8 +41,13 @@ class BackupToggleButtonState extends ConsumerState<BackupToggleButton> with Sin
   }
 
   Future<void> _onToggle(bool value) async {
+    if (!widget.enabled) {
+      return;
+    }
     await ref.read(settingsProvider).write(.backupEnabled, value);
-
+    if (!mounted) {
+      return;
+    }
     setState(() {
       _isEnabled = value;
     });
@@ -63,7 +69,8 @@ class BackupToggleButtonState extends ConsumerState<BackupToggleButton> with Sin
 
     final errorCount = ref.watch(backupProvider.select((state) => state.errorCount));
 
-    final isProcessing = uploadTasks.isNotEmpty || isSyncing || iCloudProgress.isNotEmpty;
+    final isProcessing =
+        uploadTasks.values.any((item) => item.isFailed != true) || isSyncing || iCloudProgress.isNotEmpty;
 
     return AnimatedBuilder(
       animation: _animationController,
@@ -155,7 +162,7 @@ class BackupToggleButtonState extends ConsumerState<BackupToggleButton> with Sin
                       ],
                     ),
                   ),
-                  Switch.adaptive(value: _isEnabled, onChanged: (value) => _onToggle(value)),
+                  Switch.adaptive(value: widget.enabled && _isEnabled, onChanged: widget.enabled ? _onToggle : null),
                 ],
               ),
             ),

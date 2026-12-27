@@ -4,7 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
+import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/infrastructure/repositories/network.repository.dart';
 import 'package:immich_mobile/models/server_info/server_version.model.dart';
 import 'package:immich_mobile/providers/auth.provider.dart';
@@ -187,6 +190,19 @@ class WebsocketNotifier extends StateNotifier<WebsocketState> {
     unawaited(_ref.read(backgroundSyncProvider).syncWebsocketEditV2(data));
   }
 
+  void _organizeBackupAlbums() {
+    if (!mounted || !_ref.read(appConfigProvider).backup.syncAlbums) {
+      return;
+    }
+    if (CurrentPlatform.isIOS) {
+      if (IosBackup.allowed()) {
+        unawaited(_ref.read(v5SyncProvider).organize());
+      }
+    } else {
+      unawaited(_ref.read(backgroundSyncProvider).syncLinkedAlbum());
+    }
+  }
+
   void _processBatchedAssetUploadReadyV1() {
     if (_batchedAssetUploadReady.isEmpty) {
       return;
@@ -197,7 +213,7 @@ class WebsocketNotifier extends StateNotifier<WebsocketState> {
       unawaited(
         _ref.read(backgroundSyncProvider).syncWebsocketBatchV1(_batchedAssetUploadReady.toList()).then((_) {
           if (isSyncAlbumEnabled) {
-            unawaited(_ref.read(backgroundSyncProvider).syncLinkedAlbum());
+            _organizeBackupAlbums();
           }
         }),
       );
@@ -218,7 +234,7 @@ class WebsocketNotifier extends StateNotifier<WebsocketState> {
       unawaited(
         _ref.read(backgroundSyncProvider).syncWebsocketBatchV2(_batchedAssetUploadReady.toList()).then((_) {
           if (isSyncAlbumEnabled) {
-            unawaited(_ref.read(backgroundSyncProvider).syncLinkedAlbum());
+            _organizeBackupAlbums();
           }
         }),
       );

@@ -16,10 +16,12 @@ import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/constants/locales.dart';
 import 'package:immich_mobile/data/store.dart';
 import 'package:immich_mobile/domain/services/background_worker.service.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/generated/codegen_loader.g.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/infrastructure/repositories/network.repository.dart';
+import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/pages/common/splash_screen.page.dart';
 import 'package:immich_mobile/platform/background_worker_lock_api.g.dart';
 import 'package:immich_mobile/platform/native_sync_api.g.dart';
@@ -120,7 +122,11 @@ Future<void> initApp() async {
     iOSConfig: [(Config.holdingQueue, false)],
   );
 
-  if (Platform.isIOS) {
+  if (Platform.isIOS && !IosBackup.enabled()) {
+    // Never turn an old preference into consent for a newly verified account.
+    if (IosBackup.proof?.passed != true) {
+      await SettingsRepository.instance.write(.backupEnabled, false);
+    }
     // Old URLSession uploads can survive an update. Retire only the two automatic
     // backup groups before tracking callbacks; never clear user downloads/files.
     for (final group in [kBackupGroup, kBackupLivePhotoGroup]) {
@@ -253,7 +259,7 @@ class ImmichAppState extends ConsumerState<ImmichApp> with WidgetsBindingObserve
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // needs to be delayed so that EasyLocalization is working
       final worker = ref.read(backgroundWorkerFgServiceProvider);
-      unawaited(Platform.isIOS ? worker.disable() : worker.enable());
+      unawaited(Platform.isIOS && !IosBackup.enabled() ? worker.disable() : worker.enable());
       if (Platform.isAndroid) {
         unawaited(
           ref

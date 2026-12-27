@@ -9,6 +9,8 @@ import 'package:immich_mobile/constants/locales.dart';
 import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/config/app_config.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
+import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/generated/codegen_loader.g.dart';
@@ -315,6 +317,7 @@ class SplashScreenPageState extends ConsumerState<SplashScreenPage> {
       final backupNotifier = ref.read(backupProvider.notifier);
       final lifeCycle = ref.read(appStateProvider.notifier);
       final viewIntentHandler = ref.read(viewIntentHandlerProvider);
+      final organizer = CurrentPlatform.isIOS ? ref.read(v5SyncProvider) : null;
 
       unawaited(
         ref
@@ -334,9 +337,20 @@ class SplashScreenPageState extends ConsumerState<SplashScreenPage> {
 
                   await viewIntentHandler.flushDeferredViewIntent();
 
-                  // photos-v5 owns iOS writes. Startup refreshes indexes only, even
-                  // if an older app version persisted Backup = on.
                   if (CurrentPlatform.isIOS) {
+                    if (!syncSuccess || !IosBackup.allowed()) {
+                      return;
+                    }
+                    await backgroundManager.hashAssets();
+                    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+                      unawaited(
+                        organizer!.organize(
+                          onResume: true,
+                          albums: SettingsRepository.instance.appConfig.backup.syncAlbums,
+                        ),
+                      );
+                    }
+                    await _resumeBackup(backupNotifier, lifeCycle);
                     return;
                   }
 

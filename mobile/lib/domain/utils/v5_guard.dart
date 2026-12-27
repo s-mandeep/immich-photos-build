@@ -10,15 +10,64 @@ const v5AlbumLimit = 8;
 const v5FavoriteLimit = 20;
 const v5DeleteLimit = 5;
 
-/// Reserve some space below the server's 88% guard, using the space actually available
-/// to the server, not total filesystem size (which may include reserved blocks).
-int v5ByteLimit({required int? freePhone, required int freeServer, required int usedServer}) {
-  if (freePhone == null || freePhone < 512 * v5MiB || usedServer < 0 || freeServer <= 0) {
-    return 0;
+/// Reserve space below the 88% guard using *available* space, not total
+/// filesystem size, which may include reserved blocks. Unknown is not zero.
+class UploadSpace {
+  final int? freePhone;
+  final int? freeServer;
+  final int? usedServer;
+  final String? storageError;
+
+  const UploadSpace({required this.freePhone, required this.freeServer, required this.usedServer, this.storageError});
+
+  bool get phoneKnown => (freePhone ?? 0) > 0;
+  int? get headroom {
+    final used = usedServer;
+    final free = freeServer;
+    if (free == null || used == null || free < 0 || used < 0 || storageError != null) {
+      return null;
+    }
+    return max(0, (free + used) * 86 ~/ 100 - used - 64 * v5MiB);
   }
-  final headroom = (freeServer + usedServer) * 86 ~/ 100 - usedServer - 64 * v5MiB;
-  return max(0, min(v5BatchBytes, min(headroom, (freePhone - 512 * v5MiB) ~/ 4)));
+
+  // Only the generated card (also capped at export) may use the unknown-phone
+  // exception. No upload, not even that card, can waive the server guard.
+  int limit({bool testCard = false, int queued = 0}) {
+    final server = headroom;
+    if (server == null || queued < 0) {
+      return 0;
+    }
+    final phone = phoneKnown ? (freePhone! - 512 * v5MiB) ~/ 4 : (testCard ? v5MiB : 0);
+    return max(0, min(testCard ? v5MiB : v5BatchBytes, min(server - queued, phone)));
+  }
+
+  static String _size(int? bytes) => bytes == null ? 'unknown' : '${(bytes / v5MiB).toStringAsFixed(1)} MiB ($bytes B)';
+
+  String get figures =>
+      'Phone free: ${_size(phoneKnown ? freePhone : null)}. '
+      'Server free: ${_size(freeServer)}; used: ${_size(usedServer)}; safe headroom: ${_size(headroom)}.';
+
+  String? hold({required int bytes, bool testCard = false, int queued = 0}) {
+    final reason = switch (true) {
+      _ when headroom == null => storageError ?? 'Server storage reading missing or invalid',
+      _ when queued < 0 => 'Could not verify the size of pending uploads',
+      _ when bytes <= 0 => 'Upload size unavailable',
+      _ when headroom! - queued < bytes => 'Server space guard: keep 64 MiB below 86% usage',
+      _ when !testCard && !phoneKnown => 'Phone storage unknown; only a test card is allowed',
+      _ when bytes > (testCard ? v5MiB : v5BatchBytes) => 'File exceeds the ${testCard ? 1 : 96} MiB limit',
+      _ when bytes > limit(testCard: testCard, queued: queued) =>
+        'Phone space guard: keep 512 MiB free plus room for temporary copies',
+      _ => null,
+    };
+    if (reason == null) {
+      return null;
+    }
+    return '$reason. $figures Required: ${_size(bytes)}.${queued > 0 ? ' Already queued: ${_size(queued)}.' : ''}';
+  }
 }
+
+int v5ByteLimit({required int? freePhone, required int freeServer, required int usedServer}) =>
+    UploadSpace(freePhone: freePhone, freeServer: freeServer, usedServer: usedServer).limit();
 
 /// A tap is a finite batch. Failed attempts and both parts of a Live Photo consume
 /// the budget too. There is no implicit refill or oversized-first-file exception.

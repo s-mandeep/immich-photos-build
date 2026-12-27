@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/domain/services/log.service.dart';
 import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
@@ -147,9 +148,14 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
       ]);
       _ref.invalidate(memoryLaneProvider);
       _ref.invalidate(allMemoriesProvider);
-      // v5: only refresh indexes on resume. No background handoff, cloud-id batch,
-      // bulk hash, linked-album writes, automatic deletion or concurrent upload starts.
       if (CurrentPlatform.isIOS) {
+        if (syncSuccess && IosBackup.allowed()) {
+          await _safeRun(backgroundManager.hashAssets, 'hashAssets');
+          if (_shouldContinueOperation() && IosBackup.allowed()) {
+            unawaited(_ref.read(v5SyncProvider).organize(onResume: true, albums: isAlbumLinkedSyncEnable));
+            await _resumeBackup();
+          }
+        }
         return;
       }
       if (syncSuccess) {
@@ -234,6 +240,12 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
   Future<void> _performPause() {
     if (_ref.read(authProvider).isAuthenticated) {
       _ref.read(backupProvider.notifier).stopForegroundBackup(reason: "the app being sent to the background");
+      if (CurrentPlatform.isIOS && IosBackup.enabled()) {
+        final user = Store.tryGet(StoreKey.currentUser);
+        if (user != null) {
+          unawaited(_ref.read(backupProvider.notifier).handOffToURLSession(user.id));
+        }
+      }
       _ref.read(websocketProvider.notifier).disconnect();
     }
 

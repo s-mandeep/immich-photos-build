@@ -11,6 +11,8 @@ import 'package:immich_mobile/domain/models/asset/asset_metadata.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/asset.service.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
+import 'package:immich_mobile/domain/utils/v5_guard.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/infrastructure/repositories/backup.repository.dart';
@@ -45,6 +47,7 @@ final backgroundUploadServiceProvider = Provider((ref) {
     db.backupRepository,
     ref.watch(assetMediaRepositoryProvider),
     ref.watch(assetServiceProvider),
+    iosGuard: CurrentPlatform.isIOS ? ref.watch(iosUploadGuardProvider) : null,
   );
 
   ref.onDispose(service.dispose);
@@ -98,8 +101,9 @@ class BackgroundUploadService {
     this._localAssetRepository,
     this._backupRepository,
     this._assetMediaRepository,
-    this._assetService,
-  ) {
+    this._assetService, {
+    this.iosGuard,
+  }) {
     _uploadRepository.onUploadStatus = _onUploadCallback;
     _uploadRepository.onTaskProgress = _onTaskProgressCallback;
   }
@@ -110,6 +114,23 @@ class BackgroundUploadService {
   final BackupRepository _backupRepository;
   final AssetMediaRepository _assetMediaRepository;
   final AssetService _assetService;
+  final IosUploadGuard? iosGuard;
+  bool _queuing = false;
+
+  bool _validTask(Task task) {
+    if (!CurrentPlatform.isIOS) {
+      return true;
+    }
+    try {
+      final stamp = (jsonDecode(task.metaData) as Map)['proof'] as String?;
+      return (task.group == kBackupGroup || task.group == kBackupLivePhotoGroup) &&
+          iosGuard?.current(stamp, automatic: true) == true &&
+          task.url == '${IosBackup.proof!.endpoint}/assets';
+    } catch (_) {
+      return false;
+    }
+  }
+
   final Logger _logger = Logger('BackgroundUploadService');
 
   final StreamController<TaskStatusUpdate> _taskStatusController = StreamController<TaskStatusUpdate>.broadcast();
@@ -129,7 +150,7 @@ class BackgroundUploadService {
   bool _chainRunning = false;
 
   /// Top up once fewer tasks than this are left in the session.
-  static const int chainRefillBelow = 100;
+  static const int chainRefillBelow = v5MediaLimit;
 
   void startChaining(String userId) => _chainUserId = userId;
 
@@ -190,11 +211,37 @@ class BackgroundUploadService {
   }
 
   /// Enqueue tasks to the background upload queue
-  Future<List<bool>> enqueueTasks(List<UploadTask> tasks) {
-    if (CurrentPlatform.isIOS) {
-      return Future.value(List.filled(tasks.length, false));
+  Future<List<bool>> enqueueTasks(List<UploadTask> tasks) async {
+    if (!CurrentPlatform.isIOS) {
+      return _uploadRepository.enqueueBackgroundAll(tasks);
     }
-    return _uploadRepository.enqueueBackgroundAll(tasks);
+    final denied = List<bool>.filled(tasks.length, false);
+    if (tasks.isEmpty || shouldAbortQueuingTasks || !tasks.every(_validTask)) {
+      return denied;
+    }
+    final stamp = IosBackup.proof!.remote;
+    final pending = await iosPending(_uploadRepository);
+    final sizes = await Future.wait(tasks.map(_fileSize));
+    final bytes = sizes.any((n) => n <= 0) ? 0 : sizes.fold<int>(0, (n, size) => n + size);
+    final hold = await iosGuard!.check(stamp, bytes: bytes, automatic: true, queued: pending.bytes);
+    // Recheck all guards after export and account/storage I/O, including for
+    // the still following a completed Live Photo video.
+    if (hold != null ||
+        shouldAbortQueuingTasks ||
+        !tasks.every(_validTask) ||
+        pending.ids.length + tasks.length > v5MediaLimit ||
+        bytes + pending.bytes > v5BatchBytes ||
+        tasks.any((task) => pending.ids.contains(task.taskId))) {
+      await Future.wait(tasks.map(_deleteTaskFile));
+      return denied;
+    }
+    final result = await _uploadRepository.enqueueBackgroundAll(tasks);
+    for (var i = 0; i < tasks.length; i++) {
+      if (i >= result.length || !result[i]) {
+        await _deleteTaskFile(tasks[i]);
+      }
+    }
+    return result;
   }
 
   /// Get a list of tasks that are ENQUEUED or RUNNING
@@ -204,20 +251,41 @@ class BackgroundUploadService {
 
   /// Start background upload using iOS URLSession
   ///
-  /// Fork: hands iOS's background URLSession a large batch instead of ~6 held in the app. The batch is
-  /// bounded by [UploadBatchBudget] (300 files, 2 GB, 25% of free storage, counting what is already
-  /// queued), skips assets already queued or just uploaded, and is enqueued in chunks so a cut-off run
-  /// still hands its work to iOS. Returns the number of tasks enqueued.
+  /// Each refill counts already queued bytes, re-reads the server and observes
+  /// both the temporary-copy allowance and a strict iOS limit (no oversized first file).
   Future<int> uploadBackupCandidates(String userId, {Set<String> skipIds = const {}}) async {
-    if (CurrentPlatform.isIOS) {
+    if (_queuing || (CurrentPlatform.isIOS && (!IosBackup.enabled(userId) || iosGuard == null))) {
       return 0;
     }
+    _queuing = true;
+    try {
+      return await _fill(userId, skipIds);
+    } finally {
+      _queuing = false;
+    }
+  }
+
+  Future<int> _fill(String userId, Set<String> skipIds) async {
     shouldAbortQueuingTasks = false;
+    final ios = CurrentPlatform.isIOS;
+    final stamp = ios ? IosBackup.proof?.remote : null;
 
     final queued = await _queuedState();
     // Temp files belong to the queued tasks; only clear them when nothing is queued.
-    if (queued.ids.isEmpty) {
+    if (queued.ids.isEmpty && !ios) {
       await _storageRepository.clearCache();
+    }
+    UploadSpace? space;
+    if (ios) {
+      if (queued.ids.length >= v5MediaLimit || queued.bytes >= v5BatchBytes) {
+        return 0;
+      }
+      space = await readUploadSpace(iosGuard!.apiService.serverInfoApi);
+      final hold = space.hold(bytes: 1, queued: queued.bytes);
+      if (hold != null) {
+        await IosBackup.report(hold);
+        return 0;
+      }
     }
 
     final skip = {...queued.ids, ...await _recentlyCompletedIds(), ...skipIds};
@@ -232,7 +300,9 @@ class BackgroundUploadService {
     }
 
     final budget = UploadBatchBudget(
-      freeBytes: await ForkNative.freeBytes(),
+      freeBytes: space?.freePhone ?? await ForkNative.freeBytes(),
+      maxFiles: ios ? v5MediaLimit : kUploadBatchMaxFiles,
+      maxBytes: ios ? v5BatchBytes : kUploadBatchMaxBytes,
       queuedFiles: queued.ids.length,
       queuedBytes: queued.bytes,
     );
@@ -240,11 +310,11 @@ class BackgroundUploadService {
       "Found ${candidates.length} backup candidates, ${queued.ids.length} already queued, free: ${budget.freeBytes}",
     );
 
-    const chunkSize = 20;
+    const chunkSize = v5MediaLimit;
     var enqueued = 0;
     final List<UploadTask> chunk = [];
     for (final asset in candidates) {
-      if (shouldAbortQueuingTasks || budget.isFull) {
+      if (shouldAbortQueuingTasks || budget.isFull || (ios && !iosGuard!.current(stamp, automatic: true))) {
         break;
       }
       final task = await getUploadTask(asset);
@@ -252,6 +322,18 @@ class BackgroundUploadService {
         continue;
       }
       final size = await _fileSize(task);
+      if (space != null) {
+        final hold = space.hold(bytes: size, queued: budget.bytes);
+        if (hold != null || size + budget.bytes > v5BatchBytes) {
+          await _deleteTaskFile(task);
+          if (budget.files == 0 && hold != null) {
+            await IosBackup.report(hold);
+            await retry.failed(asset.id, 'Outside the current upload budget');
+            continue;
+          }
+          break;
+        }
+      }
       if (!budget.tryAdd(size)) {
         await _deleteTaskFile(task);
         break;
@@ -282,6 +364,9 @@ class BackgroundUploadService {
 
   /// Ids and file bytes of the backup tasks iOS still holds
   Future<({Set<String> ids, int bytes})> _queuedState() async {
+    if (CurrentPlatform.isIOS) {
+      return iosPending(_uploadRepository);
+    }
     final tasks = [
       ...await _uploadRepository.getActiveTasks(kBackupGroup),
       ...await _uploadRepository.getActiveTasks(kBackupLivePhotoGroup),
@@ -340,7 +425,13 @@ class BackgroundUploadService {
     shouldAbortQueuingTasks = true;
     _chainUserId = null;
 
-    await _storageRepository.clearCache();
+    if (CurrentPlatform.isIOS) {
+      stopChaining();
+      await _uploadRepository.reset(kBackupLivePhotoGroup);
+      await _uploadRepository.deleteDatabaseRecords(kBackupLivePhotoGroup);
+    } else {
+      await _storageRepository.clearCache();
+    }
     await _uploadRepository.reset(kBackupGroup);
     await _uploadRepository.deleteDatabaseRecords(kBackupGroup);
 
@@ -356,8 +447,13 @@ class BackgroundUploadService {
   Future<void> _handleTaskStatusUpdate(TaskStatusUpdate update) async {
     // A v4 completion must not enqueue another half of a Live Photo or stack
     // an old asset using the current account after a logout/reinstall.
-    if (CurrentPlatform.isIOS && (update.task.group == kBackupGroup || update.task.group == kBackupLivePhotoGroup)) {
+    if (!_validTask(update.task)) {
       return;
+    }
+    if (CurrentPlatform.isIOS && (update.responseStatusCode == 503 || update.responseStatusCode == 507)) {
+      stopChaining();
+      final space = await readUploadSpace(iosGuard!.apiService.serverInfoApi);
+      await IosBackup.report('Server paused uploads (HTTP ${update.responseStatusCode}). ${space.figures}');
     }
     if (update.status.isFinalState && update.task.group == kBackupGroup) {
       _scheduleChainedBatch();
@@ -440,9 +536,12 @@ class BackgroundUploadService {
         return;
       }
 
+      if (!_validTask(update.task)) {
+        return;
+      }
       final uploadTask = await getLivePhotoUploadTask(localAsset, response['id'] as String);
 
-      if (uploadTask == null) {
+      if (uploadTask == null || !_validTask(update.task)) {
         return;
       }
 
@@ -509,7 +608,9 @@ class BackgroundUploadService {
     /// be touched, as the video file is already uploaded.
 
     if (isLivePhoto && group == kBackupGroup) {
-      file = retry.shouldFetchMotion(asset.id) ? await _storageRepository.getMotionFileForAsset(asset) : null;
+      file = retry.shouldFetchMotion(asset.id)
+          ? await _storageRepository.getMotionFileForAsset(asset, localOnly: CurrentPlatform.isIOS)
+          : null;
       if (file == null) {
         _logger.warning("Motion part of ${asset.id} - ${asset.name} not fetchable; queuing the still alone");
         isLivePhoto = false;
@@ -517,7 +618,7 @@ class BackgroundUploadService {
         file = await _storageRepository.getFileForAsset(asset.id);
       }
     } else if (isLivePhoto) {
-      file = await _storageRepository.getMotionFileForAsset(asset);
+      file = await _storageRepository.getMotionFileForAsset(asset, localOnly: CurrentPlatform.isIOS);
     } else {
       file = await _storageRepository.getFileForAsset(asset.id);
     }
@@ -571,6 +672,9 @@ class BackgroundUploadService {
       return null;
     }
 
+    if (CurrentPlatform.isIOS && !await _storageRepository.isAssetAvailableLocally(asset.id)) {
+      return null;
+    }
     final file = await _storageRepository.getFileForAsset(asset.id);
     if (file == null) {
       return null;
@@ -674,12 +778,15 @@ class BackgroundUploadService {
       baseDirectory: baseDirectory,
       directory: directory,
       fileField: 'assetData',
-      metaData: metadata ?? '',
+      // Local downloader metadata, not included in the server multipart fields.
+      metaData: CurrentPlatform.isIOS && metadata != null && IosBackup.allowed()
+          ? jsonEncode({...jsonDecode(metadata) as Map<String, dynamic>, 'proof': IosBackup.proof!.remote})
+          : metadata ?? '',
       group: group,
       requiresWiFi: requiresWiFi,
       priority: priority ?? 5,
       updates: Updates.statusAndProgress,
-      retries: 3,
+      retries: CurrentPlatform.isIOS ? 0 : 3,
     );
   }
 }

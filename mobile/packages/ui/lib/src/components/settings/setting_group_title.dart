@@ -22,7 +22,12 @@ class SettingGroupTitle extends StatelessWidget {
                 Icon(icon, color: context.colorScheme.onSurfaceSecondary, size: 20),
                 const SizedBox(width: 8),
               ],
-              Text(title, style: context.textTheme.labelLarge?.copyWith(color: context.colorScheme.onSurfaceSecondary)),
+              Flexible(
+                child: Text(
+                  title,
+                  style: context.textTheme.labelLarge?.copyWith(color: context.colorScheme.onSurfaceSecondary),
+                ),
+              ),
             ],
           ),
           if (subtitle != null) ...[

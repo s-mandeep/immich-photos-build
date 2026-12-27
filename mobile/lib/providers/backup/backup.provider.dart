@@ -6,6 +6,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
@@ -124,9 +125,9 @@ class BackupNotifier extends StateNotifier<BackupState> {
   }
 
   Future<void> startForegroundBackup(String userId) async {
-    if (CurrentPlatform.isIOS) {
+    if (CurrentPlatform.isIOS && !IosBackup.enabled(userId)) {
       return;
-    } // stock restart paths must not bypass the v5 proof and cap
+    }
     // Cancel any existing backup before starting a new one
     if (_cancelToken != null) {
       stopForegroundBackup(reason: "restarting the backup");
@@ -142,6 +143,9 @@ class BackupNotifier extends StateNotifier<BackupState> {
     // otherwise a resume counts duplicate successes against the old baseline (#26215).
     await getBackupStatus(userId);
 
+    if (cancelToken.isCompleted || (CurrentPlatform.isIOS && !IosBackup.enabled(userId))) {
+      return;
+    }
     return _foregroundUploadService.uploadCandidates(
       userId,
       cancelToken,
@@ -258,7 +262,7 @@ class BackupNotifier extends StateNotifier<BackupState> {
   }
 
   Future<void> startBackupWithURLSession(String userId, Future<bool> remoteSync) async {
-    if (CurrentPlatform.isIOS) {
+    if (CurrentPlatform.isIOS && !IosBackup.enabled(userId)) {
       return;
     }
     if (!mounted) {
@@ -295,7 +299,7 @@ class BackupNotifier extends StateNotifier<BackupState> {
   /// Fork (iOS): the app is leaving the foreground. Hand the next batch to the background URLSession
   /// and keep chaining batches as uploads finish, so backup continues after switching apps.
   Future<void> handOffToURLSession(String userId) async {
-    if (CurrentPlatform.isIOS) {
+    if (CurrentPlatform.isIOS && !IosBackup.enabled(userId)) {
       return;
     }
     _backgroundUploadService.startChaining(userId);
@@ -311,6 +315,12 @@ class BackupNotifier extends StateNotifier<BackupState> {
 
   /// Fork (iOS): back in the foreground; the foreground run takes over new assets.
   void stopURLSessionChaining() => _backgroundUploadService.stopChaining();
+
+  Future<void> stopBackgroundBackup() async {
+    stopURLSessionChaining();
+    await _backgroundUploadService.cancel();
+    await IosBackup.report(null);
+  }
 }
 
 final backupCandidateProvider = FutureProvider.autoDispose<List<LocalAsset>>((ref) {

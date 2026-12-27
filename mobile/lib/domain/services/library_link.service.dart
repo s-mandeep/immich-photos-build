@@ -9,8 +9,8 @@
 //     pair now counts as backed up and the mirror can pair it.
 //  4. Server albums named like the phone albums get the matched assets (create if missing; add only).
 //     Server Favourites are set from phone Favourites (add only). Nothing is ever removed from the server.
-//  5. Safety gate: automatic server->phone deletes for these pairs stay OFF until 100 pairs whose original is on
-//     the phone hash (networkAccessAllowed=false) to exactly the server checksum.
+//  5. Sample up to 100 on-device originals without network access. A sample or a metadata join is never
+//     permission to remove a phone photo: the Trash review verifies each original separately.
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -21,12 +21,15 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/domain/utils/library_album_planner.dart';
 import 'package:immich_mobile/domain/utils/library_link_matcher.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
+import 'package:immich_mobile/providers/api.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
 import 'package:immich_mobile/repositories/album_api_repository.dart';
 import 'package:immich_mobile/repositories/asset_api.repository.dart';
+import 'package:immich_mobile/services/api.service.dart';
 import 'package:immich_mobile/utils/option.dart';
 import 'package:logging/logging.dart';
 import 'package:path_provider/path_provider.dart';
@@ -36,6 +39,7 @@ final libraryLinkServiceProvider = Provider(
     db: ref.watch(driftProvider),
     assetApi: ref.watch(assetApiRepositoryProvider),
     albumApi: ref.watch(albumApiRepositoryProvider),
+    api: ref.watch(apiServiceProvider),
   ),
 );
 
@@ -62,12 +66,14 @@ class LibraryLinkState {
   LinkGateStatus get gate => evaluateLinkGate(sampled: sampled, equal: equal);
 
   String get gateText => switch (gate) {
-    LinkGateStatus.passed => 'Hash check PASSED ($equal/$sampled equal): deletes enabled for linked photos',
-    LinkGateStatus.failed => 'Hash check FAILED (${sampled - equal} of $sampled differ): deletes stay OFF',
+    LinkGateStatus.passed =>
+      'Hash sample passed ($equal/$sampled equal). Every phone removal still requires a separate verified Trash review.',
+    LinkGateStatus.failed =>
+      'Hash check failed (${sampled - equal} of $sampled differ). A metadata match is not proof of a backup.',
     LinkGateStatus.pending =>
       sampled == 0 && linkedLocalIds.isEmpty
           ? 'Not linked yet'
-          : 'Hash check pending ($equal/$kLinkGateSample on-phone samples): deletes stay OFF',
+          : 'Hash check pending ($equal/$kLinkGateSample on-phone samples). No automatic removals.',
   };
 
   Map<String, Object?> toJson() => {
@@ -108,9 +114,10 @@ class LibraryLinkService {
   final Drift _db;
   final AssetApiRepository _assetApi;
   final AlbumApiRepository _albumApi;
+  final ApiService _api;
   bool _running = false;
 
-  LibraryLinkService({required this._db, required this._assetApi, required this._albumApi});
+  LibraryLinkService({required this._db, required this._assetApi, required this._albumApi, required this._api});
 
   static Future<File> _file(String userId, String suffix) async {
     final dir = await getApplicationSupportDirectory();
@@ -144,8 +151,9 @@ class LibraryLinkService {
   /// Runs the whole pass. [progress] gets short status lines for the settings page.
   Future<LibraryLinkState> link(void Function(String) progress) async {
     final user = Store.tryGet(StoreKey.currentUser);
-    if (user == null) {
-      throw StateError('Not logged in');
+    final proofId = IosBackup.proof?.remote;
+    if (user == null || proofId == null || !IosBackup.allowed(owner: user.id, endpoint: _api.apiClient.basePath)) {
+      throw StateError('Link library requires a passed deletion test on this account');
     }
     if (_running) {
       throw StateError('Already running');
@@ -156,14 +164,24 @@ class LibraryLinkService {
       if (!fullAccess) {
         throw StateError('Needs full photo library access (Settings > Privacy > Photos > Immich > Full Access)');
       }
-      return await _link(user, progress);
+      if ((await _api.usersApi.getMyUser())?.id != user.id) {
+        throw StateError('Sign-in not verified');
+      }
+      return await _link(user, progress, proofId);
     } finally {
       _running = false;
     }
   }
 
-  Future<LibraryLinkState> _link(UserDto user, void Function(String) progress) async {
+  Future<LibraryLinkState> _link(UserDto user, void Function(String) progress, String proofId) async {
     final String userId = user.id;
+    void check() {
+      if (!IosBackup.allowed(owner: userId, endpoint: _api.apiClient.basePath) || IosBackup.proof?.remote != proofId) {
+        throw StateError('Link stopped: account or deletion test changed');
+      }
+    }
+
+    check();
     final previous = await loadState(userId);
     final sw = Stopwatch()..start();
 
@@ -183,7 +201,7 @@ class LibraryLinkService {
                  rex.file_size AS file_size, rex.date_time_original AS dto
           FROM remote_asset_entity rae
           LEFT JOIN remote_exif_entity rex ON rex.asset_id = rae.id
-          WHERE rae.owner_id = ?1 AND rae.deleted_at IS NULL
+          WHERE rae.owner_id = ?1 AND rae.deleted_at IS NULL AND rae.library_id IS NULL AND rae.visibility IN (0, 2)
           ''',
           variables: [Variable.withString(userId)],
           readsFrom: {_db.remoteAssetEntity, _db.remoteExifEntity},
@@ -223,10 +241,10 @@ class LibraryLinkService {
 
     // 3. Write the server checksum into the phone asset records.
     final hashes = {for (final m in result.matches) m.phoneId: m.server.checksum};
+    check();
     await _db.localAssetRepository.updateHashes(hashes);
     final linked = {...previous.linkedLocalIds.where(localChecksum.containsKey), ...hashes.keys};
-    // Saved at once (photos-v4): if iOS stops the run after this point, the new metadata pairs are still held
-    // back from server->phone deletes by the hash gate.
+    // Save progress at once. This is not a deletion receipt.
     var progressState = previous.copyWith(linkedLocalIds: linked);
     await _saveState(userId, progressState);
 
@@ -243,7 +261,7 @@ class LibraryLinkService {
 
     // 4a. Favourites: phone favourite -> server favourite (add only).
     final toFavorite = phone
-        .where((p) => p.favorite)
+        .where((p) => p.favorite && Store.get(StoreKey.mirrorFavorites, true))
         .map((p) => remoteOf[p.id])
         .nonNulls
         .where((s) => !s.favorite)
@@ -251,6 +269,7 @@ class LibraryLinkService {
         .toList();
     progress('Setting ${toFavorite.length} server Favourites...');
     for (var i = 0; i < toFavorite.length; i += 500) {
+      check();
       final chunk = toFavorite.sublist(i, min(i + 500, toFavorite.length));
       await _assetApi.update(chunk, isFavorite: const Option.some(true));
       await _db.remoteAssetRepository.updateAssets(chunk, isFavorite: const Option.some(true));
@@ -316,6 +335,7 @@ class LibraryLinkService {
     var albumsCreated = 0;
     var albumsReused = 0;
     for (final plan in plans) {
+      check();
       if (plan.skipped) {
         albumLines.add(plan.reportLine());
         continue;
@@ -347,6 +367,12 @@ class LibraryLinkService {
           targetIdByKey[plan.targetKey] = albumId;
         }
         for (var i = start; albumId != null && i < plan.toAdd.length; i += 1000) {
+          check();
+          final fresh = await _api.albumsApi.getAlbumInfo(albumId);
+          if (fresh == null || fresh.id != albumId || !IosBackup.privateAlbum(fresh, userId)) {
+            throw StateError('Destination is shared or ownership is unverified');
+          }
+          check();
           final res = await _albumApi.addAssets(albumId, plan.toAdd.sublist(i, min(i + 1000, plan.toAdd.length)));
           added += res.added.length;
         }
@@ -355,7 +381,9 @@ class LibraryLinkService {
       } catch (e) {
         _log.warning('Album "${plan.album.name}" failed: $e');
         albumAdds += added;
-        albumLines.add(plan.reportLine(added: added, error: '$e'.replaceAll(RegExp(r'\s+'), ' ')));
+        albumLines.add(
+          plan.reportLine(added: added, error: e is StateError ? e.message : 'Request failed (${e.runtimeType})'),
+        );
       }
     }
     final albumsSkipped = plans.where((p) => p.skipped && p.skipReason != 'excluded').length;
@@ -403,6 +431,7 @@ class LibraryLinkService {
       linkedAt: DateTime.now(),
       createdAlbums: createdAlbums,
     );
+    check();
     await _saveState(userId, state);
 
     // Report (shareable from settings).

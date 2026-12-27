@@ -4,8 +4,11 @@ import 'package:auto_route/auto_route.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/domain/services/sync_linked_album.service.dart';
+import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/providers/background_sync.provider.dart';
@@ -65,6 +68,12 @@ class _BackupAlbumSelectionPageState extends ConsumerState<BackupAlbumSelectionP
         .toList();
 
     if (enableSyncUploadAlbum && selectedAlbums.isNotEmpty) {
+      if (CurrentPlatform.isIOS) {
+        if (IosBackup.allowed(owner: user.id)) {
+          unawaited(ref.read(v5SyncProvider).organize());
+        }
+        return;
+      }
       setState(() {
         _handleLinkedAlbumFuture = ref.read(syncLinkedAlbumServiceProvider).manageLinkedAlbums(selectedAlbums, user.id);
       });
@@ -121,14 +130,18 @@ class _BackupAlbumSelectionPageState extends ConsumerState<BackupAlbumSelectionP
           final backupNotifier = ref.read(backupProvider.notifier);
           final backgroundSync = ref.read(backgroundSyncProvider);
           final nativeSync = ref.read(nativeSyncApiProvider);
-          if (totalChanged) {
+          if (totalChanged && (!CurrentPlatform.isIOS || IosBackup.allowed(owner: user.id))) {
             // Waits for hashing to be cancelled before starting a new one
-            unawaited(nativeSync.cancelHashing().whenComplete(() => backgroundSync.hashAssets()));
+            final prepare = nativeSync.cancelHashing().whenComplete(() => backgroundSync.hashAssets());
+            unawaited(prepare);
             if (isBackupEnabled) {
               backupNotifier.stopForegroundBackup(reason: "backup albums updated");
               unawaited(
-                backgroundSync.syncRemote().then((success) {
+                backgroundSync.syncRemote().then((success) async {
                   if (success) {
+                    if (CurrentPlatform.isIOS) {
+                      await prepare;
+                    }
                     return backupNotifier.startForegroundBackup(user.id);
                   } else {
                     Logger('BackupAlbumSelectionPage').warning('Background sync failed, not starting backup');

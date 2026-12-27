@@ -5,22 +5,25 @@ import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/extensions/theme_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
+import 'package:immich_mobile/pages/common/settings.page.dart';
 import 'package:immich_mobile/presentation/widgets/backup/backup_toggle_button.widget.dart';
 import 'package:immich_mobile/providers/background_sync.provider.dart';
 import 'package:immich_mobile/providers/backup/backup.provider.dart';
 import 'package:immich_mobile/providers/backup/backup_album.provider.dart';
+import 'package:immich_mobile/providers/infrastructure/platform.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/permission.provider.dart';
 import 'package:immich_mobile/providers/sync_status.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
 import 'package:immich_mobile/routing/router.dart';
 import 'package:immich_mobile/widgets/backup/backup_info_card.dart';
-import 'package:immich_mobile/widgets/settings/backup_settings/backup_settings.dart';
+import 'package:immich_mobile/widgets/settings/backup_settings/v5_panel.dart';
 import 'package:immich_ui/immich_ui.dart';
 import 'package:logging/logging.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -42,9 +45,6 @@ class _BackupPageState extends ConsumerState<BackupPage> {
   void initState() {
     super.initState();
 
-    if (CurrentPlatform.isIOS) {
-      return;
-    } // the v5 panel owns its wake lock and index refresh
     unawaited(WakelockPlus.enable());
 
     final currentUser = ref.read(currentUserProvider);
@@ -53,17 +53,24 @@ class _BackupPageState extends ConsumerState<BackupPage> {
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) {
+        return;
+      }
       final backupNotifier = ref.read(backupProvider.notifier);
       final syncManager = ref.read(backgroundSyncProvider);
 
       await backupNotifier.getBackupStatus(currentUser.id);
-
+      if (!mounted) {
+        return;
+      }
       backupNotifier.updateSyncing(true);
-      syncSuccess = await syncManager.syncRemote();
-      backupNotifier.updateSyncing(false);
-
-      if (mounted) {
-        await backupNotifier.getBackupStatus(currentUser.id);
+      try {
+        syncSuccess = await syncManager.syncRemote();
+      } finally {
+        if (mounted && backupNotifier.mounted) {
+          backupNotifier.updateSyncing(false);
+          await backupNotifier.getBackupStatus(currentUser.id);
+        }
       }
     });
   }
@@ -71,22 +78,20 @@ class _BackupPageState extends ConsumerState<BackupPage> {
   @override
   void dispose() {
     super.dispose();
-    if (!CurrentPlatform.isIOS) {
-      unawaited(WakelockPlus.disable());
-    }
+    unawaited(WakelockPlus.disable());
   }
 
   @override
   Widget build(BuildContext context) {
-    if (CurrentPlatform.isIOS) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('Backup')),
-        body: const BackupSettings(),
-      );
+    final ios = CurrentPlatform.isIOS;
+    if (ios) {
+      ref.watch(iosProofChangesProvider);
     }
+    final locked = ios && !IosBackup.allowed();
+    final hold = ios ? IosBackup.reportFor(ref.watch(iosSpaceHoldProvider).valueOrNull) : '';
     final selectedAlbum = ref
         .watch(backupAlbumProvider)
-        .where((album) => album.backupSelection == BackupSelection.selected)
+        .where((album) => album.backupSelection == BackupSelection.selected && (!ios || !album.isIosSharedAlbum))
         .toList();
 
     final error = ref.watch(backupProvider.select((p) => p.error));
@@ -96,11 +101,15 @@ class _BackupPageState extends ConsumerState<BackupPage> {
 
     Future<void> startBackup() async {
       final currentUser = Store.tryGet(StoreKey.currentUser);
-      if (currentUser == null) {
+      if (currentUser == null || (ios && !IosBackup.enabled(currentUser.id))) {
         return;
       }
 
-      if (syncSuccess == null) {
+      if (ios) {
+        await ref.read(backgroundWorkerFgServiceProvider).enable();
+        await backupSyncManager.hashAssets();
+      }
+      if (syncSuccess != true || ios) {
         backupNotifier.updateSyncing(true);
         syncSuccess = await backupSyncManager.syncRemote();
         backupNotifier.updateSyncing(false);
@@ -128,8 +137,14 @@ class _BackupPageState extends ConsumerState<BackupPage> {
         ),
         actions: [
           IconButton(
-            onPressed: () {
-              unawaited(context.pushRoute(const BackupOptionsRoute()));
+            onPressed: () async {
+              await context.pushRoute(const BackupOptionsRoute());
+              if (mounted) {
+                final user = ref.read(currentUserProvider);
+                if (user != null) {
+                  await backupNotifier.getBackupStatus(user.id);
+                }
+              }
             },
             icon: const Icon(Icons.settings_outlined),
             tooltip: context.t.backup_options,
@@ -143,17 +158,31 @@ class _BackupPageState extends ConsumerState<BackupPage> {
             child: ListView(
               children: [
                 const SizedBox(height: 8),
+                if (locked)
+                  const ListTile(
+                    leading: Icon(Icons.lock_outline),
+                    title: Text('Backup locked until the deletion test passes'),
+                    subtitle: Text(
+                      'You can select albums and check counts. Uploads, album and Favourites sync, Link library and server-to-phone deletions are locked. Only the test card can be uploaded.',
+                    ),
+                  ),
                 const _BackupAlbumSelectionCard(),
-                if (selectedAlbum.isNotEmpty) ...[
+                if (ios || selectedAlbum.isNotEmpty) ...[
                   const _TotalCard(),
                   const _BackupCard(),
                   const _RemainderCard(),
                   const Divider(),
                   BackupToggleButton(
+                    enabled:
+                        !locked && (!ios || selectedAlbum.isNotEmpty || ref.watch(appConfigProvider).backup.enabled),
                     onStart: () async => await startBackup(),
                     onStop: () {
                       syncSuccess = null;
                       backupNotifier.stopForegroundBackup(reason: "backup button toggled off");
+                      if (ios) {
+                        unawaited(ref.read(backgroundWorkerFgServiceProvider).disable());
+                        unawaited(backupNotifier.stopBackgroundBackup());
+                      }
                     },
                   ),
                   switch (error) {
@@ -178,13 +207,46 @@ class _BackupPageState extends ConsumerState<BackupPage> {
                       ),
                     ),
                   },
+                  if (hold.isNotEmpty) ListTile(leading: const Icon(Icons.pause_circle_outline), title: Text(hold)),
+                  if (ios) const _UploadProgress(),
                   const _BackupFooter(),
+                  if (ios) ...[
+                    const Divider(),
+                    const V5Panel(),
+                    const Divider(),
+                    ListTile(
+                      leading: const Icon(Icons.cleaning_services_outlined),
+                      title: Text(context.t.free_up_space),
+                      subtitle: const Text('Scan and preview only. This does not delete phone or server copies.'),
+                      onTap: () => context.pushRoute(SettingsSubRoute(section: SettingSection.freeUpSpace)),
+                    ),
+                  ],
                 ],
               ],
             ),
           ),
         ],
       ),
+    );
+  }
+}
+
+class _UploadProgress extends ConsumerWidget {
+  const _UploadProgress();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final items = ref.watch(backupProvider.select((state) => state.uploadItems));
+    final task = items.values.where((item) => item.isFailed != true).firstOrNull;
+    if (task == null) {
+      return const SizedBox.shrink();
+    }
+    final progress = task.progress.clamp(0.0, 1.0);
+    return ListTile(
+      title: Text(task.filename, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: LinearProgressIndicator(value: progress),
+      trailing: Text('${(progress * 100).round()}%'),
+      onTap: () => context.pushRoute(const UploadDetailRoute()),
     );
   }
 }
@@ -274,8 +336,10 @@ class _BackupFooterState extends ConsumerState<_BackupFooter> with WidgetsBindin
   @override
   Widget build(BuildContext context) {
     final isBackupEnabled = ref.watch(appConfigProvider.select((config) => config.backup.enabled));
-    final notificationStatus = ref.watch(notificationPermissionProvider);
-    final batteryOptimizationStatus = ref.watch(batteryOptimizationProvider).valueOrNull;
+    final notificationStatus = CurrentPlatform.isAndroid ? ref.watch(notificationPermissionProvider) : null;
+    final batteryOptimizationStatus = CurrentPlatform.isAndroid
+        ? ref.watch(batteryOptimizationProvider).valueOrNull
+        : null;
 
     return Column(
       children: [
@@ -316,7 +380,7 @@ class _BackupFooterState extends ConsumerState<_BackupFooter> with WidgetsBindin
         TextButton.icon(
           icon: const Icon(Icons.info_outline_rounded),
           onPressed: () => context.pushRoute(const UploadDetailRoute()),
-          label: Text(context.t.view_details),
+          label: Text(CurrentPlatform.isIOS ? context.t.upload_details : context.t.view_details),
         ),
       ],
     );
@@ -450,7 +514,7 @@ class _BackupCard extends ConsumerWidget {
     final syncStatus = ref.watch(syncStatusProvider);
 
     return BackupInfoCard(
-      title: context.t.backup_controller_page_backup,
+      title: CurrentPlatform.isIOS ? 'Backed up' : context.t.backup_controller_page_backup,
       subtitle: context.t.backup_controller_page_backup_sub,
       info: backupCount.toString(),
       isLoading: syncStatus.isRemoteSyncing,

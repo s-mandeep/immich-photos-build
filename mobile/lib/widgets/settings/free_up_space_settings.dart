@@ -137,6 +137,9 @@ class _FreeUpSpaceSettingsState extends ConsumerState<FreeUpSpaceSettings> {
   }
 
   Future<void> _deleteAssets() async {
+    if (CurrentPlatform.isIOS) {
+      return; // an active backup is not a verified server Trash receipt
+    }
     final state = ref.read(cleanupProvider);
 
     if (state.assetsToDelete.isEmpty || state.selectedDate == null) {
@@ -274,7 +277,12 @@ class _FreeUpSpaceSettingsState extends ConsumerState<FreeUpSpaceSettings> {
                   borderRadius: const BorderRadius.all(Radius.circular(12)),
                   border: Border.all(color: context.primaryColor.withValues(alpha: 0.25)),
                 ),
-                child: Text(context.t.free_up_space_description, style: context.textTheme.bodyMedium),
+                child: Text(
+                  CurrentPlatform.isIOS
+                      ? 'Scan and preview only. Check the originals on the server before freeing phone space in Photos. Native Photos deletions never delete server copies. In-app phone removal requires verified server Trash and confirmation.'
+                      : context.t.free_up_space_description,
+                  style: context.textTheme.bodyMedium,
+                ),
               ),
             ),
 
@@ -603,7 +611,7 @@ class _FreeUpSpaceSettingsState extends ConsumerState<FreeUpSpaceSettings> {
                 Step(
                   stepStyle: styleForState(step3State, isDestructive: true),
                   title: Text(
-                    context.t.move_to_device_trash,
+                    CurrentPlatform.isIOS ? context.t.preview : context.t.move_to_device_trash,
                     style: context.textTheme.titleMedium?.copyWith(
                       fontWeight: FontWeight.w600,
                       color: step3State == StepState.disabled
@@ -626,10 +634,12 @@ class _FreeUpSpaceSettingsState extends ConsumerState<FreeUpSpaceSettings> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    context.t.cleanup_step4_summary(
-                                      count: state.assetsToDelete.length,
-                                      date: DateFormat.yMMMd().format(state.selectedDate!),
-                                    ),
+                                    CurrentPlatform.isIOS
+                                        ? '${state.assetsToDelete.length} possible matches. Preview only; nothing will be removed.'
+                                        : context.t.cleanup_step4_summary(
+                                            count: state.assetsToDelete.length,
+                                            date: DateFormat.yMMMd().format(state.selectedDate!),
+                                          ),
                                     style: context.textTheme.labelLarge?.copyWith(fontSize: 15),
                                   ),
                                 ],
@@ -644,23 +654,24 @@ class _FreeUpSpaceSettingsState extends ConsumerState<FreeUpSpaceSettings> {
                         style: OutlinedButton.styleFrom(minimumSize: const Size(double.infinity, 48)),
                       ),
                       const SizedBox(height: 12),
-                      ElevatedButton.icon(
-                        onPressed: state.isDeleting ? null : _deleteAssets,
-                        icon: state.isDeleting
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                              )
-                            : const Icon(Icons.delete_forever),
-                        label: Text(state.isDeleting ? context.t.cleanup_deleting : context.t.move_to_device_trash),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: context.colorScheme.error,
-                          foregroundColor: context.colorScheme.onError,
-                          minimumSize: const Size(double.infinity, 56),
-                          textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                      if (!CurrentPlatform.isIOS)
+                        ElevatedButton.icon(
+                          onPressed: state.isDeleting ? null : _deleteAssets,
+                          icon: state.isDeleting
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                )
+                              : const Icon(Icons.delete_forever),
+                          label: Text(state.isDeleting ? context.t.cleanup_deleting : context.t.move_to_device_trash),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: context.colorScheme.error,
+                            foregroundColor: context.colorScheme.onError,
+                            minimumSize: const Size(double.infinity, 56),
+                            textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                          ),
                         ),
-                      ),
                     ],
                   ),
                   isActive: hasAssets,

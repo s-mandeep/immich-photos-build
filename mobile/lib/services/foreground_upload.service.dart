@@ -9,6 +9,8 @@ import 'package:immich_mobile/domain/models/asset/asset_metadata.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart' hide AssetVisibility;
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/asset.service.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
+import 'package:immich_mobile/domain/utils/v5_guard.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/network_capability_extensions.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
@@ -27,7 +29,6 @@ import 'package:immich_mobile/services/upload_retry.tracker.dart';
 import 'package:logging/logging.dart';
 import 'package:openapi/api.dart';
 import 'package:path/path.dart' as p;
-import 'package:photo_manager/photo_manager.dart' show PMProgressHandler;
 
 /// Callbacks for upload progress and status updates
 class UploadCallbacks {
@@ -48,6 +49,7 @@ final foregroundUploadServiceProvider = Provider((ref) {
     ref.watch(connectivityApiProvider),
     ref.watch(assetMediaRepositoryProvider),
     ref.watch(assetServiceProvider),
+    iosGuard: CurrentPlatform.isIOS ? ref.watch(iosUploadGuardProvider) : null,
   );
 });
 
@@ -63,8 +65,9 @@ class ForegroundUploadService {
     this._backupRepository,
     this._connectivityApi,
     this._assetMediaRepository,
-    this._assetService,
-  );
+    this._assetService, {
+    this.iosGuard,
+  });
 
   final UploadRepository _uploadRepository;
   final StorageRepository _storageRepository;
@@ -72,6 +75,32 @@ class ForegroundUploadService {
   final ConnectivityApi _connectivityApi;
   final AssetMediaRepository _assetMediaRepository;
   final AssetService _assetService;
+  final IosUploadGuard? iosGuard;
+
+  Future<String?> _checkFiles(List<File> files, String? proof, {required bool automatic}) async {
+    if (!CurrentPlatform.isIOS) {
+      return null;
+    }
+    if (iosGuard == null) {
+      return 'Upload guard unavailable.';
+    }
+    var bytes = 0;
+    for (final file in files) {
+      final length = await file.length();
+      if (length <= 0) {
+        bytes = 0;
+        break;
+      }
+      bytes += length;
+    }
+    final pending = await iosPending(_uploadRepository);
+    final reason = await iosGuard!.check(proof, bytes: bytes, automatic: automatic, queued: pending.bytes);
+    if (reason != null && automatic && bytes <= v5BatchBytes) {
+      shouldAbortUpload = true;
+    }
+    return reason;
+  }
+
   final Logger _logger = Logger('ForegroundUploadService');
 
   bool shouldAbortUpload = false;
@@ -108,10 +137,20 @@ class ForegroundUploadService {
     UploadCallbacks callbacks = const UploadCallbacks(),
     bool useSequentialUpload = false,
   }) async {
-    if (CurrentPlatform.isIOS) {
+    final ios = CurrentPlatform.isIOS;
+    if (ios && (!IosBackup.enabled(userId) || iosGuard == null)) {
       return;
     }
+    final proof = ios ? IosBackup.proof?.remote : null;
     var candidates = await _backupRepository.getCandidates(userId);
+    if (ios) {
+      final queued = await iosPending(_uploadRepository);
+      candidates = candidates.where((a) => !queued.ids.contains(a.id)).toList();
+      if (queued.bytes < 0) {
+        await iosGuard!.check(proof, bytes: 1, automatic: true, queued: -1);
+        return;
+      }
+    }
     if (candidates.isEmpty) {
       return;
     }
@@ -124,8 +163,15 @@ class ForegroundUploadService {
     final hasWifi = networkCapabilities.isUnmetered;
     _logger.info('Network capabilities: $networkCapabilities, hasWifi/isUnmetered: $hasWifi');
 
-    if (useSequentialUpload) {
-      await _uploadSequentially(items: candidates, cancelToken: cancelToken, hasWifi: hasWifi, callbacks: callbacks);
+    if (ios || useSequentialUpload) {
+      // Serial on iOS so parallel exports cannot spend the same server headroom.
+      await _uploadSequentially(
+        items: candidates,
+        cancelToken: cancelToken,
+        hasWifi: hasWifi,
+        callbacks: callbacks,
+        proof: proof,
+      );
     } else {
       await _executeWithWorkerPool<LocalAsset>(
         items: candidates,
@@ -137,7 +183,7 @@ class ForegroundUploadService {
         processItem: (asset) => uploadSingleAsset(asset, cancelToken, callbacks: callbacks),
       );
     }
-    if (!cancelToken.isCompleted) {
+    if (!cancelToken.isCompleted && !shouldAbortUpload && (!ios || IosBackup.proof?.remote == proof)) {
       await retryPendingMotionParts(cancelToken);
     }
   }
@@ -145,9 +191,10 @@ class ForegroundUploadService {
   /// Fork: uploads the motion parts of Live Photos whose stills went up alone, once their retry time has
   /// come, and links each to its still on the server. A failure backs off further.
   Future<void> retryPendingMotionParts(Completer<void>? cancelToken) async {
-    if (CurrentPlatform.isIOS) {
+    if (CurrentPlatform.isIOS && (!IosBackup.enabled() || iosGuard == null)) {
       return;
     }
+    final proof = CurrentPlatform.isIOS ? IosBackup.proof?.remote : null;
     final retry = UploadRetryTracker.instance;
     for (final assetId in retry.motionRetriesDue()) {
       if (shouldAbortUpload || (cancelToken?.isCompleted ?? false)) {
@@ -167,6 +214,9 @@ class ForegroundUploadService {
           continue;
         }
         final fileName = await _assetMediaRepository.getOriginalFilename(asset.id) ?? asset.name;
+        if (await _checkFiles([motionFile], proof, automatic: true) != null || (cancelToken?.isCompleted ?? false)) {
+          return;
+        }
         final result = await _uploadRepository.uploadFile(
           file: motionFile,
           originalFileName: p.setExtension(fileName, p.extension(motionFile.path)),
@@ -187,6 +237,7 @@ class ForegroundUploadService {
         }
         if (result.isSuccess &&
             result.remoteAssetId != null &&
+            (!CurrentPlatform.isIOS || iosGuard?.current(proof, automatic: true) == true) &&
             await _uploadRepository.linkLivePhotoVideo(stillRemoteId, result.remoteAssetId!)) {
           _logger.info('Motion part of Live Photo $assetId uploaded and linked');
           await retry.succeeded(assetId);
@@ -213,7 +264,7 @@ class ForegroundUploadService {
       if (!local) {
         return null; // Fork (11 Nov): no iCloud downloads
       }
-      final future = _storageRepository.getMotionFileForAsset(asset);
+      final future = _storageRepository.getMotionFileForAsset(asset, localOnly: CurrentPlatform.isIOS);
       final file = await future.timeout(const Duration(seconds: 90), onTimeout: () => null);
       return file;
     } catch (error) {
@@ -228,6 +279,7 @@ class ForegroundUploadService {
     required Completer<void> cancelToken,
     required bool hasWifi,
     required UploadCallbacks callbacks,
+    required String? proof,
   }) async {
     await _clearCacheUnlessQueued();
     shouldAbortUpload = false;
@@ -243,7 +295,7 @@ class ForegroundUploadService {
         continue;
       }
 
-      await uploadSingleAsset(asset, cancelToken, callbacks: callbacks);
+      await uploadSingleAsset(asset, cancelToken, callbacks: callbacks, proof: proof, automatic: true);
     }
   }
 
@@ -256,9 +308,10 @@ class ForegroundUploadService {
     if (localAssets.isEmpty) {
       return;
     }
-    if (CurrentPlatform.isIOS) {
+    final proof = CurrentPlatform.isIOS ? IosBackup.proof?.remote : null;
+    if (CurrentPlatform.isIOS && (!IosBackup.allowed() || iosGuard == null)) {
       for (final asset in localAssets) {
-        callbacks.onError?.call(asset.id, 'Use the verified foreground pass in Settings > Backup.');
+        callbacks.onError?.call(asset.id, 'Pass the deletion test in Backup before uploading.');
       }
       return;
     }
@@ -266,7 +319,8 @@ class ForegroundUploadService {
     await _executeWithWorkerPool<LocalAsset>(
       items: localAssets,
       cancelToken: cancelToken,
-      processItem: (asset) => uploadSingleAsset(asset, cancelToken, callbacks: callbacks),
+      concurrentWorkers: CurrentPlatform.isIOS ? 1 : 3,
+      processItem: (asset) => uploadSingleAsset(asset, cancelToken, callbacks: callbacks, proof: proof),
     );
   }
 
@@ -281,21 +335,24 @@ class ForegroundUploadService {
     if (files.isEmpty) {
       return;
     }
-    if (CurrentPlatform.isIOS) {
+    final proof = CurrentPlatform.isIOS ? IosBackup.proof?.remote : null;
+    if (CurrentPlatform.isIOS && (!IosBackup.allowed() || iosGuard == null)) {
       for (final file in files) {
-        onError?.call(p.hash(file.path).toString(), 'Use the verified foreground pass in Settings > Backup.');
+        onError?.call(p.hash(file.path).toString(), 'Pass the deletion test in Backup before uploading.');
       }
       return;
     }
     await _executeWithWorkerPool<File>(
       items: files,
       cancelToken: cancelToken,
+      concurrentWorkers: CurrentPlatform.isIOS ? 1 : 3,
       processItem: (file) async {
         final fileId = p.hash(file.path).toString();
 
         final result = await _uploadSingleFile(
           file,
           deviceAssetId: fileId,
+          proof: proof,
           cancelToken: cancelToken,
           onProgress: (bytes, totalBytes) => onProgress?.call(fileId, bytes, totalBytes),
         );
@@ -367,7 +424,13 @@ class ForegroundUploadService {
     LocalAsset asset,
     Completer<void>? cancelToken, {
     required UploadCallbacks callbacks,
+    String? proof,
+    bool automatic = false,
   }) async {
+    if (CurrentPlatform.isIOS && iosGuard?.current(proof, automatic: automatic) != true) {
+      callbacks.onError?.call(asset.id, 'Upload locked for this account.');
+      return;
+    }
     final t = StaticTranslations.instance;
     final assetNotFoundOnDevice = CurrentPlatform.isAndroid
         ? t.asset_not_found_on_device_android
@@ -401,53 +464,16 @@ class ForegroundUploadService {
         await retry.failed(asset.id, 'iCloud-only original (not downloaded)');
         return;
       }
-      if (!isAvailableLocally && CurrentPlatform.isIOS) {
-        _logger.info("Loading iCloud asset ${asset.id} - ${asset.name}");
-
-        // Create progress handler for iCloud download
-        PMProgressHandler? progressHandler;
-        StreamSubscription? progressSubscription;
-
-        progressHandler = PMProgressHandler();
-        progressSubscription = progressHandler.stream.listen((event) {
-          callbacks.onICloudProgress?.call(asset.localId!, event.progress);
-        });
-
-        try {
-          file = await _storageRepository.loadFileFromCloud(asset.id, progressHandler: progressHandler);
-          if (fetchMotion && file != null) {
-            livePhotoFile = await _fetchMotionFile(asset);
-            motionMissing = livePhotoFile == null;
-          }
-        } finally {
-          await progressSubscription.cancel();
-        }
-      } else {
-        // Get files locally
-        file = await _storageRepository.getFileForAsset(asset.id);
-        if (file == null) {
-          _logger.warning("Failed to get file ${asset.id} - ${asset.name}");
-          callbacks.onError?.call(asset.localId!, assetNotFoundOnDevice);
-          await retry.failed(asset.id, 'original not fetchable');
-          return;
-        }
-
-        // For live photos, get the motion video file
-        if (fetchMotion) {
-          livePhotoFile = await _fetchMotionFile(asset);
-          if (livePhotoFile == null) {
-            // Fork: upload the still alone; the motion part is retried later with backoff.
-            _logger.warning("Failed to obtain motion part of the livePhoto - ${asset.name}; uploading the still alone");
-            motionMissing = true;
-          }
-        }
-      }
-
+      // No network-capable fallback for originals missing from the phone.
+      file = await _storageRepository.getFileForAsset(asset.id);
       if (file == null) {
-        _logger.warning("Failed to obtain file from iCloud for asset ${asset.id} - ${asset.name}");
-        callbacks.onError?.call(asset.localId!, t.asset_not_found_on_icloud);
-        await retry.failed(asset.id, 'original not fetchable from iCloud');
+        callbacks.onError?.call(asset.localId!, assetNotFoundOnDevice);
+        await retry.failed(asset.id, 'original not fetchable');
         return;
+      }
+      if (fetchMotion) {
+        livePhotoFile = await _fetchMotionFile(asset);
+        motionMissing = livePhotoFile == null;
       }
 
       final fileName = await _assetMediaRepository.getOriginalFilename(asset.id) ?? asset.name;
@@ -466,6 +492,17 @@ class ForegroundUploadService {
         'duration': (asset.durationMs ?? 0).toString(),
       };
 
+      final hold = await _checkFiles([file, ?livePhotoFile], proof, automatic: automatic);
+      if (hold != null) {
+        if (automatic && !shouldAbortUpload) {
+          await retry.failed(asset.id, 'Outside the current upload budget');
+        }
+        callbacks.onError?.call(asset.id, hold);
+        return;
+      }
+      if (shouldAbortUpload || (cancelToken?.isCompleted ?? false)) {
+        return;
+      }
       // Upload live photo video first if available
       String? livePhotoVideoId;
       if (entity.isLivePhoto && livePhotoFile != null) {
@@ -495,6 +532,10 @@ class ForegroundUploadService {
         }
       }
 
+      if (CurrentPlatform.isIOS &&
+          (iosGuard?.current(proof, automatic: automatic) != true || (cancelToken?.isCompleted ?? false))) {
+        return;
+      }
       if (livePhotoVideoId != null) {
         fields['livePhotoVideoId'] = livePhotoVideoId;
       }
@@ -545,6 +586,11 @@ class ForegroundUploadService {
         callbacks.onError?.call(asset.localId!, result.errorMessage!);
         await retry.failed(asset.id, 'upload error ${result.statusCode ?? ''}: ${result.errorMessage}');
 
+        if (CurrentPlatform.isIOS && (result.statusCode == 503 || result.statusCode == 507)) {
+          shouldAbortUpload = true;
+          final space = await readUploadSpace(iosGuard!.apiService.serverInfoApi);
+          await IosBackup.report('Server paused uploads (HTTP ${result.statusCode}). ${space.figures}');
+        }
         if (result.errorMessage == "Quota has been exceeded!") {
           shouldAbortUpload = true;
         }
@@ -577,6 +623,7 @@ class ForegroundUploadService {
   Future<UploadResult> _uploadSingleFile(
     File file, {
     required String deviceAssetId,
+    required String? proof,
     required Completer<void>? cancelToken,
     void Function(int bytes, int totalBytes)? onProgress,
   }) async {
@@ -597,6 +644,10 @@ class ForegroundUploadService {
         'duration': '0',
       };
 
+      final hold = await _checkFiles([file], proof, automatic: false);
+      if (hold != null) {
+        return UploadResult.error(errorMessage: hold);
+      }
       return await _uploadRepository.uploadFile(
         file: file,
         originalFileName: filename,

@@ -1,12 +1,7 @@
 part of 'v5_sync.service.dart';
 
 extension _Albums on _Pass {
-  bool privateOwned(api.AlbumResponseDto a) =>
-      !a.shared &&
-      !a.hasSharedLink &&
-      a.albumUsers.length == 1 &&
-      a.albumUsers.single.role == api.AlbumUserRole.owner &&
-      a.albumUsers.single.user.id == user.id;
+  bool privateOwned(api.AlbumResponseDto a) => IosBackup.privateAlbum(a, user.id);
 
   Future<void> syncAlbums() async {
     check();

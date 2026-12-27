@@ -13,6 +13,7 @@ import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/domain/utils/background_sync.dart';
 import 'package:immich_mobile/domain/utils/library_album_planner.dart';
 import 'package:immich_mobile/domain/utils/mirror_sync_planner.dart';
@@ -32,7 +33,6 @@ import 'package:immich_mobile/repositories/asset_media.repository.dart';
 import 'package:immich_mobile/repositories/upload.repository.dart';
 import 'package:immich_mobile/services/api.service.dart';
 import 'package:immich_mobile/services/upload_retry.tracker.dart';
-import 'package:immich_mobile/utils/fork_native.dart';
 import 'package:immich_mobile/utils/option.dart';
 import 'package:openapi/api.dart' as api;
 import 'package:path/path.dart' as path;
@@ -42,7 +42,7 @@ part 'mirror_sync.service.dart';
 part 'v5_upload.dart';
 part 'v5_albums.dart';
 
-enum V5Action { createCard, trashCard, checkCard, latest, metadata, reviewTrash, selectedTrash }
+enum V5Action { createCard, trashCard, checkCard, latest, metadata, reviewTrash, selectedTrash, organize, onResume }
 
 typedef V5Confirm = Future<bool?> Function(String title, String body, String accept);
 
@@ -72,10 +72,15 @@ class V5SyncService {
 
   static _Pass? _active;
   static void cancelActive() => _active?.cancel();
-  static V5Proof? get proof => V5Proof.read(
-    Store.tryGet(StoreKey.v5Proof),
-    Store.tryGet(StoreKey.currentUser)?.id ?? '',
-    Store.tryGet(StoreKey.serverEndpoint) ?? '',
+  static V5Proof? get proof => IosBackup.proof;
+
+  // This path has no upload, Trash action or approval capability. Never
+  // substitute an automatic Yes for a human decision on a foreground pass.
+  Future<String> organize({bool onResume = false, bool albums = true}) => run(
+    onResume ? V5Action.onResume : V5Action.organize,
+    confirm: (_, _, _) async => null,
+    progress: (_) {},
+    organizeAlbums: albums,
   );
 
   static String get report {
@@ -97,6 +102,7 @@ class V5SyncService {
     required V5Confirm confirm,
     required void Function(String) progress,
     List<String> selection = const [],
+    bool organizeAlbums = true,
   }) async {
     if (!CurrentPlatform.isIOS || _active != null) {
       return 'Wait for the current pass to finish.';
@@ -111,7 +117,7 @@ class V5SyncService {
     final deadline = Timer(const Duration(minutes: 4), pass.cancel);
     String result;
     try {
-      await pass.execute(action, selection);
+      await pass.execute(action, selection, organizeAlbums);
       result = pass.summary;
     } on _Hold catch (e) {
       result = '${pass.summary}\n${e.message}';
@@ -130,7 +136,7 @@ class V5SyncService {
       _active = null;
     }
     final message = '${DateTime.now().toString().substring(0, 16)} · ${result.trim()}';
-    if (pass.sameAccount) {
+    if (pass.sameAccount && action != V5Action.onResume) {
       await Store.put(StoreKey.v5LastReport, jsonEncode({'user': user.id, 'server': endpoint, 'message': message}));
     }
     return message;
@@ -159,6 +165,7 @@ class _Pass {
   final void Function(String) progress;
   final cancellation = Completer<void>();
   final notes = <String>[];
+  String? requiredProof;
   _Pass(this.service, this.user, this.endpoint, this.confirm, this.progress);
 
   String get summary => notes.join('\n');
@@ -170,6 +177,7 @@ class _Pass {
   bool get current =>
       !cancellation.isCompleted &&
       sameAccount &&
+      (requiredProof == null || V5SyncService.proof?.remote == requiredProof && V5SyncService.proof?.passed == true) &&
       !Store.get(StoreKey.readonlyModeEnabled, false) &&
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
   void cancel() {
@@ -187,7 +195,7 @@ class _Pass {
   Future<bool> fullAccess() async => await channel.invokeMethod<bool>('fullAccess') == true;
   Future<T> request<T>(Future<T> call) => call.timeout(const Duration(seconds: 30));
 
-  Future<void> authenticate() async {
+  Future<void> authenticate({required bool requireIdleQueue}) async {
     check();
     final account = await request(service.apiService.usersApi.getMyUser(abortTrigger: cancellation.future));
     if (account?.id != user.id || !sameAccount) {
@@ -196,9 +204,11 @@ class _Pass {
     if (!await fullAccess()) {
       throw const _Hold('Full Photos access is required. Limited access is never treated as a deletion.');
     }
-    for (final group in [kBackupGroup, kBackupLivePhotoGroup]) {
-      if ((await request(service.uploads.getActiveTasks(group))).isNotEmpty) {
-        throw const _Hold('Old iOS backup tasks are still active. Close and reopen the app before testing.');
+    if (requireIdleQueue) {
+      for (final group in [kBackupGroup, kBackupLivePhotoGroup]) {
+        if ((await request(service.uploads.getActiveTasks(group))).isNotEmpty) {
+          throw const _Hold('iOS backup uploads are still active. Wait for them to finish before uploading here.');
+        }
       }
     }
     check();
@@ -249,7 +259,7 @@ class _Pass {
     );
   }
 
-  Future<void> execute(V5Action action, List<String> selection) async {
+  Future<void> execute(V5Action action, List<String> selection, bool organizeAlbums) async {
     final proof = V5SyncService.proof;
     final pilot = const {V5Action.createCard, V5Action.trashCard, V5Action.checkCard}.contains(action);
     if (!pilot && proof?.passed != true) {
@@ -258,8 +268,9 @@ class _Pass {
     if (pilot && proof?.passed == true) {
       throw const _Hold('Test already passed.');
     }
+    requiredProof = pilot ? null : proof?.remote;
     progress('Checking account and Photos access…');
-    await authenticate();
+    await authenticate(requireIdleQueue: pilot || action == V5Action.latest);
     if (pilot) {
       await requireTrash();
       return testCard(action, proof);
@@ -282,9 +293,13 @@ class _Pass {
       await uploadLatest(state);
       await refresh(); // never organise a just-uploaded item from a stale server index
     }
-    await mirror(state, review: false);
-    await syncAlbums();
-    notes.add('Stopped after one pass. No automatic refill.');
+    if (action != V5Action.organize) {
+      await mirror(state, review: false);
+    }
+    if (organizeAlbums) {
+      await syncAlbums();
+    }
+    notes.add('Finished this pass. Automatic backup uses the Backup switch.');
   }
 
   Future<void> testCard(V5Action action, V5Proof? saved) async {
@@ -293,10 +308,7 @@ class _Pass {
       if (proof?.remote != null) {
         throw const _Hold('Use the existing test card.');
       }
-      final limit = await byteLimit();
-      if (limit < v5MiB) {
-        throw const _Hold('Insufficient safe upload space. No new card created.');
-      }
+      await byteLimit(testCard: true);
       if (proof == null) {
         final ok = await confirm(
           'Create one test card?',

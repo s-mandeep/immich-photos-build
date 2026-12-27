@@ -72,17 +72,20 @@ extension _Upload on _Pass {
     }
   }
 
-  Future<int> byteLimit() async {
+  Future<int> byteLimit({bool testCard = false}) async {
     check();
+    final space = await readUploadSpace(service.apiService.serverInfoApi, abortTrigger: cancellation.future);
+    check();
+    final reason = space.hold(bytes: testCard ? v5MiB : 1, testCard: testCard);
+    if (reason != null) {
+      throw _Hold(reason);
+    }
+    notes.add(space.figures);
     if (!(await request(service.network.getCapabilities())).isUnmetered) {
-      throw const _Hold('Connect to unmetered Wi-Fi. v5 will not queue cellular uploads.');
+      throw const _Hold('Connect to unmetered Wi-Fi for the test or Sync latest.');
     }
-    final space = await request(service.apiService.serverInfoApi.getStorage(abortTrigger: cancellation.future));
-    final freePhone = await ForkNative.freeBytes();
-    if (space == null) {
-      return 0;
-    }
-    return v5ByteLimit(freePhone: freePhone, freeServer: space.diskAvailableRaw, usedServer: space.diskUseRaw);
+    check();
+    return space.limit(testCard: testCard);
   }
 
   /// Reject, rather than guess, on partial lookups, existing trash or an ambiguous result.
@@ -215,9 +218,6 @@ extension _Upload on _Pass {
       return;
     }
     final budget = V5Budget(await byteLimit());
-    if (budget.full) {
-      throw const _Hold('No safe upload headroom. Check server storage or free phone space.');
-    }
     final startingBytes = budget.bytesLeft;
     final ok = await confirm(
       'Sync latest?',

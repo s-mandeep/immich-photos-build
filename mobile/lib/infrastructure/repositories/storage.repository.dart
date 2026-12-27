@@ -36,12 +36,18 @@ class StorageRepository {
   }
 
   // TODO(agg23): Unify these methods
-  Future<File?> getMotionFileForAsset(LocalAsset asset) async {
+  Future<File?> getMotionFileForAsset(LocalAsset asset, {bool localOnly = false}) async {
     File? file;
     final log = Logger('StorageRepository');
 
     try {
       final entity = await AssetEntity.fromId(asset.id);
+      // A local still does not establish that the paired motion video is local.
+      if (localOnly &&
+          CurrentPlatform.isIOS &&
+          (entity == null || !await entity.isLocallyAvailable(isOrigin: true, withSubtype: true))) {
+        return null;
+      }
       file = await entity?.originFileWithSubtype;
       if (file == null) {
         log.warning(

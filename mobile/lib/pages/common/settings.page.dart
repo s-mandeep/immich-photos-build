@@ -61,15 +61,7 @@ enum SettingSection {
     SettingSection.advanced => const AdvancedSettings(),
     SettingSection.assetViewer => const AssetViewerSettings(),
     SettingSection.backup => const BackupSettings(),
-    SettingSection.freeUpSpace =>
-      CurrentPlatform.isIOS
-          ? const ListTile(
-              title: Text('Automatic cleanup is off'),
-              subtitle: Text(
-                'After checking a backup, use Photos to remove only the phone copy. Use Backup to review server Trash.',
-              ),
-            )
-          : const FreeUpSpaceSettings(),
+    SettingSection.freeUpSpace => const FreeUpSpaceSettings(),
     SettingSection.languages => const LanguageSettings(),
     SettingSection.networking => const NetworkingSettings(),
     SettingSection.notifications => const NotificationSetting(),
@@ -114,7 +106,11 @@ class _MobileLayout extends StatelessWidget {
                     title: setting.title(context.t),
                     subtitle: setting.subtitle(context.t),
                     icon: setting.icon,
-                    onTap: () => context.pushRoute(SettingsSubRoute(section: setting)),
+                    onTap: () => context.pushRoute(
+                      CurrentPlatform.isIOS && setting == SettingSection.backup
+                          ? const BackupRoute()
+                          : SettingsSubRoute(section: setting),
+                    ),
                   ),
                 ],
         )

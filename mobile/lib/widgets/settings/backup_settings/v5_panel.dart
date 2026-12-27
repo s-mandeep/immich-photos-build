@@ -3,8 +3,10 @@ import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
+import 'package:immich_mobile/providers/backup/backup.provider.dart';
 import 'package:immich_mobile/providers/backup/backup_album.provider.dart';
 import 'package:immich_mobile/routing/router.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -33,9 +35,12 @@ class V5Panel extends ConsumerStatefulWidget {
   ConsumerState<V5Panel> createState() => _V5PanelState();
 }
 
-class _V5PanelState extends ConsumerState<V5Panel> {
+class _V5PanelState extends ConsumerState<V5Panel> with AutomaticKeepAliveClientMixin {
   bool busy = false;
   String status = '';
+
+  @override
+  bool get wantKeepAlive => true;
 
   @override
   void dispose() {
@@ -72,6 +77,10 @@ class _V5PanelState extends ConsumerState<V5Panel> {
         confirm: (title, body, accept) => mounted ? v5Confirm(context, title, body, accept) : Future.value(),
       );
       showStatus(message);
+      final user = Store.tryGet(StoreKey.currentUser);
+      if (mounted && user != null) {
+        await ref.read(backupProvider.notifier).getBackupStatus(user.id);
+      }
     } catch (error) {
       showStatus('Stopped (${error.runtimeType}). Refresh before retrying.');
     } finally {
@@ -110,6 +119,8 @@ class _V5PanelState extends ConsumerState<V5Panel> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
+    ref.watch(iosProofChangesProvider);
     final proof = V5SyncService.proof;
     final passed = proof?.passed == true;
     final albums = ref.watch(backupAlbumProvider);
@@ -124,11 +135,13 @@ class _V5PanelState extends ConsumerState<V5Panel> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            passed ? 'Test passed · manual sync' : 'First: prove deletion with a test card',
+            passed ? 'Deletion test passed' : 'First: prove deletion with a test card',
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 6),
-          const Text('Foreground only. Keep this screen open. Old automatic uploads and background refills are off.'),
+          const Text(
+            'Keep this screen open for these manual actions. Automatic and background uploads use the separate Enable Backup switch.',
+          ),
           if (!passed) ...[
             const SizedBox(height: 12),
             if (proof?.remote == null) ...[
@@ -149,7 +162,9 @@ class _V5PanelState extends ConsumerState<V5Panel> {
             ],
             if (proof != null)
               TextButton(onPressed: busy ? null : resetFixture, child: const Text('Forget incomplete test')),
-            const Text('Latest uploads, albums, favourites and real Trash reviews stay locked until the test passes.'),
+            const Text(
+              'Uploads, album and Favourites sync, Link library and server-to-phone deletions stay locked until the test passes. You can select albums now.',
+            ),
           ] else ...[
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -158,7 +173,7 @@ class _V5PanelState extends ConsumerState<V5Panel> {
               trailing: TextButton(onPressed: busy ? null : selectAlbums, child: const Text('Choose')),
             ),
             const Text(
-              'Choose the library album (Recents) for all recent photos, or just specific albums. On unmetered Wi-Fi, each tap checks at most 20 items and uploads up to 96 MiB. Oversized, edited or unavailable originals are held, never fetched from iCloud.',
+              'Sync latest uses your selected albums and date (last 14 days if unset). On unmetered Wi-Fi, each tap checks at most 20 items and uploads up to 96 MiB. Oversized, edited or unavailable originals are held, never fetched from iCloud.',
             ),
             const SizedBox(height: 8),
             const Text(

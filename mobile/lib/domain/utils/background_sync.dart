@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/domain/utils/migrate_cloud_ids.dart' as m;
 import 'package:immich_mobile/domain/utils/sync_linked_album.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
@@ -160,9 +161,9 @@ class BackgroundSyncManager {
   }
 
   Future<void> hashAssets() {
-    if (CurrentPlatform.isIOS) {
+    if (CurrentPlatform.isIOS && !IosBackup.allowed()) {
       return Future.value();
-    } // v5 hashes only the selected finite batch
+    } // no bulk preparation before the test; counts still use the local index
     if (_hashTask != null) {
       return _hashTask!.future.catchError((_) {}, test: (error) => error is CanceledError);
     }
@@ -270,7 +271,7 @@ class BackgroundSyncManager {
   Future<void> syncLinkedAlbum() {
     if (CurrentPlatform.isIOS) {
       return Future.value();
-    } // includes websocket callbacks
+    } // iOS uses the private-destination organizer instead of legacy album writes
     if (_linkedAlbumSyncTask != null) {
       return _linkedAlbumSyncTask!.future.catchError((_) {}, test: (error) => error is CanceledError);
     }

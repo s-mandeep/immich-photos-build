@@ -56,7 +56,7 @@ void main() {
   });
 
   test('timezone shift (5h30) accepted only with equal known size and a single candidate', () {
-    final shift = 5 * 3600 + 1800;
+    const shift = 5 * 3600 + 1800;
     final ok = matchLibrary([_p('a', 'IMG_0001.HEIC')], [_s('1', 'IMG_0001.HEIC', t: _t + shift)]);
     expect(ok.matches.single.shifted, isTrue);
 

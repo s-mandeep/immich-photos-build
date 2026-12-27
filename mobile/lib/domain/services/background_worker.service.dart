@@ -8,6 +8,7 @@ import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/data/data_controller.dart';
 import 'package:immich_mobile/data/store.dart';
 import 'package:immich_mobile/domain/services/hash.service.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
 import 'package:immich_mobile/domain/services/local_sync.service.dart';
 import 'package:immich_mobile/domain/services/log.service.dart';
 import 'package:immich_mobile/domain/services/sync_stream.service.dart';
@@ -90,7 +91,8 @@ class BackgroundWorkerBgService extends BackgroundWorkerFlutterApi {
     BackgroundWorkerFlutterApi.setUp(this);
   }
 
-  bool get _isBackupEnabled => SettingsRepository.instance.appConfig.backup.enabled;
+  bool get _isBackupEnabled =>
+      CurrentPlatform.isIOS ? IosBackup.enabled() : SettingsRepository.instance.appConfig.backup.enabled;
 
   Future<void> init() async {
     try {
@@ -143,6 +145,12 @@ class BackgroundWorkerBgService extends BackgroundWorkerFlutterApi {
     _logger.info('iOS background upload started with maxSeconds: ${maxSeconds}s');
     final sw = Stopwatch()..start();
     try {
+      // An old task can be delivered even after an upgrade or cancellation.
+      // Check this engine's fresh store before touching any photo or rescheduling.
+      if (!_isBackupEnabled || _isCleanedUp) {
+        return;
+      }
+      await _ref?.read(backgroundWorkerFgServiceProvider).enable();
       final budget = maxSeconds != null ? Duration(seconds: maxSeconds - 1) : null;
 
       // Only for Background Processing tasks
@@ -207,7 +215,7 @@ class BackgroundWorkerBgService extends BackgroundWorkerFlutterApi {
     while (!_cancellationToken.isCompleted && !_isCleanedUp) {
       await Future.any([Future.delayed(poll), _cancellationToken.future]);
       final uploadService = _ref?.read(backgroundUploadServiceProvider);
-      if (_cancellationToken.isCompleted || uploadService == null) {
+      if (_cancellationToken.isCompleted || uploadService == null || !_isBackupEnabled) {
         return;
       }
       var queued = await uploadService.queuedCount();

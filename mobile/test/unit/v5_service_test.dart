@@ -1,8 +1,10 @@
 // The production runner, an in-memory Drift store, an isolated PhotoKit channel
 // double, and a fake server that can only soft-trash the exact generated fixture.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:background_downloader/background_downloader.dart';
 import 'package:crypto/crypto.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
@@ -13,10 +15,13 @@ import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/album/album.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
+import 'package:immich_mobile/domain/services/ios_backup.service.dart';
+import 'package:immich_mobile/domain/services/library_link.service.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
 import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/domain/utils/background_sync.dart';
 import 'package:immich_mobile/domain/utils/v5_guard.dart';
+import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/store.repository.dart';
 import 'package:immich_mobile/platform/connectivity_api.g.dart';
 import 'package:immich_mobile/repositories/album_api_repository.dart';
@@ -24,8 +29,16 @@ import 'package:immich_mobile/repositories/asset_api.repository.dart';
 import 'package:immich_mobile/repositories/asset_media.repository.dart';
 import 'package:immich_mobile/repositories/upload.repository.dart';
 import 'package:immich_mobile/services/api.service.dart';
+import 'package:immich_mobile/services/background_upload.service.dart';
+import 'package:immich_mobile/services/foreground_upload.service.dart';
+import 'package:immich_mobile/utils/fork_native.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:openapi/api.dart' as api;
+
+import '../fixtures/asset.stub.dart';
+import '../infrastructure/repository.mock.dart';
+import '../mocks/asset_entity.mock.dart';
+import '../service.mocks.dart';
 
 class _Api extends Mock implements ApiService {}
 
@@ -76,6 +89,10 @@ void main() {
   late StoreService store;
   late V5SyncService service;
   late _Users users;
+  late _Api client;
+  late _Server server;
+  late _Space space;
+  late int? phoneBytes;
   late _Assets assets;
   late _Albums albums;
   late _AlbumCatalog catalog;
@@ -113,22 +130,24 @@ void main() {
     binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     db = Drift(NativeDatabase.memory());
     store = await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
+    await SettingsRepository.ensureInitialized(db);
     await store.put(
       StoreKey.currentUser,
       UserDto(id: owner, email: 'fixture@test.invalid', name: 'Fixture', profileChangedAt: DateTime.utc(2026)),
     );
     await store.put(StoreKey.serverEndpoint, endpoint);
     await store.put(StoreKey.deviceId, 'fixture-device');
-    final client = _Api();
+    client = _Api();
     users = _Users();
     final account = _User();
-    final server = _Server();
+    server = _Server();
     features = _Features();
     assets = _Assets();
     catalog = _AlbumCatalog();
     albums = _Albums();
     network = _Network();
-    final space = _Space();
+    space = _Space();
+    phoneBytes = 2000 * v5MiB;
     item = _Info();
     media = _Media();
     deletes = _Deletes();
@@ -243,7 +262,7 @@ void main() {
           log.add('star');
           return [local];
         case 'freeBytes':
-          return 2000 * v5MiB;
+          return phoneBytes;
         case 'v5Fixture':
           log.add('create');
           return {'id': local, 'name': name, 'checksum': digest};
@@ -302,6 +321,221 @@ void main() {
     await db.close();
     await root.delete(recursive: true);
   });
+
+  test('phone capacity falls back in order on null, zero or error, but honours a real low value', () async {
+    final sources = <String>[];
+    final replies = <Object?>[];
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'freeBytes');
+      sources.add(call.arguments as String);
+      final value = replies.removeAt(0);
+      if (value is Exception) {
+        throw value;
+      }
+      return value;
+    });
+    for (final first in <Object?>[null, 0, PlatformException(code: 'unavailable')]) {
+      sources.clear();
+      replies.addAll([first, 7 * 1000 * 1000 * 1000]);
+      expect(await ForkNative.freeBytes(), 7 * 1000 * 1000 * 1000);
+      expect(sources, ['importantUsage', 'volumeAvailableCapacity']);
+    }
+    sources.clear();
+    replies.addAll([null, 0, 9 * v5MiB]);
+    expect(await ForkNative.freeBytes(), 9 * v5MiB);
+    expect(sources, ['importantUsage', 'volumeAvailableCapacity', 'systemFreeSize']);
+    sources.clear();
+    replies.add(17);
+    expect(await ForkNative.freeBytes(), 17);
+    expect(sources, ['importantUsage']);
+    replies.addAll([null, 0, -1]);
+    expect(await ForkNative.freeBytes(), isNull);
+  });
+
+  for (final value in <int?>[null, 0, 7 * 1000 * 1000 * 1000]) {
+    test('phone $value: bounded test card succeeds with actual server headroom', () async {
+      phoneBytes = value;
+      when(() => space.diskAvailableRaw).thenReturn(3_707_400_192);
+      when(() => space.diskUseRaw).thenReturn(19_168_149_504);
+      final message = await run(V5Action.createCard);
+      expect(message, contains('verified on server'));
+      expect(message, contains(value == null || value == 0 ? 'Phone free: unknown' : '$value B'));
+      expect(message, contains('${space.diskAvailableRaw} B'));
+      expect(message, contains('${space.diskUseRaw} B'));
+      expect(log, ['create', 'check', 'upload']);
+      expect(V5SyncService.proof?.passed, isFalse);
+    });
+  }
+
+  test('known low phone and full server block with both readings and the precise cause', () async {
+    phoneBytes = 20 * v5MiB;
+    final phoneHold = await run(V5Action.createCard);
+    expect(phoneHold, contains('Phone space guard'));
+    expect(phoneHold, contains('$phoneBytes B'));
+    expect(phoneHold, contains('${space.diskAvailableRaw} B'));
+    phoneBytes = 7 * 1000 * 1000 * 1000;
+    when(() => space.diskAvailableRaw).thenReturn(0);
+    final serverHold = await run(V5Action.createCard);
+    expect(serverHold, contains('Server space guard'));
+    expect(serverHold, contains('Server free: 0.0 MiB (0 B)'));
+    expect(serverHold, contains('$phoneBytes B'));
+    expect(log, isEmpty);
+  });
+
+  test('null server response, permission error and timeout stay unknown, not insufficient', () async {
+    for (final cause in ['empty response', 'HTTP 403', 'timed out']) {
+      when(() => server.getStorage(abortTrigger: any(named: 'abortTrigger'))).thenAnswer((_) async {
+        if (cause == 'HTTP 403') {
+          throw api.ApiException(403, 'private response');
+        }
+        if (cause == 'timed out') {
+          throw TimeoutException('private response');
+        }
+        return null;
+      });
+      final message = await run(V5Action.createCard);
+      expect(message, contains('Server storage unknown'));
+      expect(message, contains(cause));
+      expect(message, contains('$phoneBytes B'));
+      expect(message, contains('Server free: unknown'));
+      expect(message, isNot(contains('nsufficient')));
+      expect(message, isNot(contains('private response')));
+    }
+    expect(log, isEmpty);
+  });
+
+  test('ordinary uploads need matching proof, enabled backup, known space and pending-byte allowance', () async {
+    final guard = IosUploadGuard(client);
+    Future<String?> check({int queued = 0}) => guard.check(remote, bytes: v5MiB, queued: queued, automatic: true);
+    await SettingsRepository.instance.write(.backupEnabled, true);
+    expect(await check(), contains('locked'));
+    expect(await service.organize(), contains('Test deletion first'));
+    expect(await service.organize(onResume: true), contains('Test deletion first'));
+    final link = LibraryLinkService(db: db, assetApi: deletes, albumApi: albums, api: client);
+    await expectLater(link.link((_) {}), throwsStateError);
+    verifyZeroInteractions(sync);
+    verifyZeroInteractions(albums);
+    await store.put(
+      StoreKey.v5Proof,
+      proof.finish(V5Removal.removed, (
+        id: remote,
+        owner: owner,
+        checksum: digest,
+        trashed: true,
+        eligible: true,
+      )).encode(),
+    );
+    expect(await check(), isNull);
+    expect(guard.current('old-proof', automatic: true), isFalse);
+    phoneBytes = null;
+    expect(await check(), contains('Phone storage unknown'));
+    expect(IosBackup.reportFor(store.tryGet(StoreKey.backupSpaceHold)), contains('Phone free: unknown'));
+    phoneBytes = 7 * 1000 * 1000 * 1000;
+    when(() => space.diskAvailableRaw).thenReturn(1500 * v5MiB);
+    when(() => space.diskUseRaw).thenReturn(8500 * v5MiB);
+    expect(await check(queued: 36 * v5MiB), contains('Server space guard'));
+    expect(await check(queued: -1), contains('pending uploads'));
+    expect(await check(queued: 35 * v5MiB), isNull);
+    expect(IosBackup.reportFor(store.tryGet(StoreKey.backupSpaceHold)), isEmpty);
+    await SettingsRepository.instance.write(.backupEnabled, false);
+    expect(await check(), contains('locked'));
+    expect(await guard.check(remote, bytes: v5MiB, automatic: false), isNull);
+    await store.put(StoreKey.serverEndpoint, 'other');
+    expect(guard.current(remote, automatic: false), isFalse);
+  });
+
+  test(
+    'actual foreground and background services refuse an old switch, respect storage, upload after proof and stop again',
+    () async {
+      final guard = IosUploadGuard(client);
+      final storage = MockStorageRepository();
+      final backup = MockBackupRepository();
+      final entity = MockAssetEntity();
+      final assetService = MockAssetService();
+      final fg = ForegroundUploadService(uploads, storage, backup, network, media, assetService, iosGuard: guard);
+      final bg = BackgroundUploadService(
+        uploads,
+        storage,
+        MockLocalAssetRepository(),
+        backup,
+        media,
+        assetService,
+        iosGuard: guard,
+      );
+      addTearDown(bg.dispose);
+      final asset = LocalAssetStub.image1.copyWith(id: local, checksum: digest);
+      final file = File('${root.path}${Platform.pathSeparator}fixture.jpg');
+      await file.writeAsBytes(payload);
+      when(() => backup.getCandidates(owner)).thenAnswer((_) async => [asset]);
+      when(() => storage.getAssetEntityForAsset(asset)).thenAnswer((_) async => entity);
+      when(() => storage.isAssetAvailableLocally(local)).thenAnswer((_) async => true);
+      when(() => storage.clearCache()).thenAnswer((_) async {});
+      when(() => storage.getFileForAsset(local)).thenAnswer((_) async => file);
+      when(() => entity.isLivePhoto).thenReturn(false);
+      when(() => media.getOriginalFilename(local)).thenAnswer((_) async => 'fixture.jpg');
+      when(() => assetService.getLocalAsset(local)).thenAnswer((_) async => null);
+      when(() => assetService.stackEditedUpload(any(), any(), any())).thenAnswer((_) async {});
+      when(() => uploads.getTaskRecords(any())).thenAnswer((_) async => []);
+      final queued = <UploadTask>[];
+      when(() => uploads.enqueueBackgroundAll(any())).thenAnswer((call) async {
+        queued.addAll(call.positionalArguments.single as List<UploadTask>);
+        return [true];
+      });
+      when(
+        () => uploads.uploadFile(
+          file: file,
+          originalFileName: 'fixture.jpg',
+          fields: any(named: 'fields'),
+          cancelToken: any(named: 'cancelToken'),
+          onProgress: any(named: 'onProgress'),
+          logContext: any(named: 'logContext'),
+        ),
+      ).thenAnswer((call) async {
+        log.add('foreground');
+        return UploadResult.success(remoteAssetId: remote);
+      });
+      final holds = <String>[];
+      Future<void> foreground() => fg.uploadCandidates(
+        owner,
+        Completer<void>(),
+        callbacks: UploadCallbacks(onError: (_, reason) => holds.add(reason)),
+      );
+      await SettingsRepository.instance.write(.backupEnabled, true);
+      await foreground();
+      expect(await bg.uploadBackupCandidates(owner), 0);
+      verifyZeroInteractions(backup);
+      await store.put(
+        StoreKey.v5Proof,
+        proof.finish(V5Removal.removed, (
+          id: remote,
+          owner: owner,
+          checksum: digest,
+          trashed: true,
+          eligible: true,
+        )).encode(),
+      );
+      when(() => space.diskAvailableRaw).thenReturn(10 * v5MiB);
+      await foreground();
+      expect(await bg.uploadBackupCandidates(owner), 0);
+      expect(log, isEmpty);
+      expect(holds.single, contains('Server space guard'));
+      expect(queued, isEmpty);
+      when(() => space.diskAvailableRaw).thenReturn(4000 * v5MiB);
+      await foreground();
+      expect(log, ['foreground']);
+      expect(await bg.uploadBackupCandidates(owner), 1);
+      expect(jsonDecode(queued.single.metaData)['proof'], remote);
+      expect(queued.single.fields.containsKey('proof'), isFalse);
+      expect(queued.single.requiresWiFi, isTrue);
+      final stale = queued.single;
+      await SettingsRepository.instance.write(.backupEnabled, false);
+      expect(await bg.enqueueTasks([stale]), [false]);
+      await foreground();
+      expect(await bg.uploadBackupCandidates(owner), 0);
+      expect(queued, hasLength(1));
+      expect(log, ['foreground']);
+    },
+  );
 
   test('real Drift: after proof, one fresh item and one album, star, review and restore remain separate', () async {
     await store.put(StoreKey.v5Proof, proof.encode());

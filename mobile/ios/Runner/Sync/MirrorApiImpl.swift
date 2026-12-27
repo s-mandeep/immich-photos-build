@@ -58,9 +58,14 @@ class MirrorApiImpl: NSObject {
       // Fork background backup: free storage for batch sizing, and background time for the hand-off
       // to the background URLSession when the app leaves the foreground.
       case "freeBytes":
-        let url = URL(fileURLWithPath: NSTemporaryDirectory())
-        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        result(values?.volumeAvailableCapacityForImportantUsage.map { Int($0) })
+        // Query the actual export volume. Each resource key is optional and
+        // can throw independently. ForkNative requests the next source on a
+        // failed, missing or non-positive reading, never on a real low value.
+        let source = call.arguments as? String
+        v5Work.async {
+          let bytes = availableBytes(on: FileManager.default.temporaryDirectory, source: source)
+          DispatchQueue.main.async { result(bytes) }
+        }
       case "beginBackgroundTask":
         var taskId: UIBackgroundTaskIdentifier = .invalid
         taskId = UIApplication.shared.beginBackgroundTask(withName: "immich.fork.backup") {
@@ -98,6 +103,20 @@ class MirrorApiImpl: NSObject {
     let wanted: [PHAssetResourceType] = asset.mediaType == .video ? [.video] : [.photo]
     if let r = resources.first(where: { wanted.contains($0.type) }) { return r }
     return asset.getResource()
+  }
+
+  private static func availableBytes(on url: URL, source: String?) -> Int64? {
+    switch source {
+    case "volumeAvailableCapacity":
+      let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+      return values?.volumeAvailableCapacity.map { Int64($0) }
+    case "systemFreeSize":
+      let attributes = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
+      return (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
+    default:
+      let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+      return values?.volumeAvailableCapacityForImportantUsage
+    }
   }
 
   /// Every asset's metadata plus the user's own albums. Reads PhotoKit's local database only:
