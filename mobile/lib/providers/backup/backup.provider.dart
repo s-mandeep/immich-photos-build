@@ -6,6 +6,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
 import 'package:immich_mobile/services/background_upload.service.dart';
@@ -123,6 +124,9 @@ class BackupNotifier extends StateNotifier<BackupState> {
   }
 
   Future<void> startForegroundBackup(String userId) async {
+    if (CurrentPlatform.isIOS) {
+      return;
+    } // stock restart paths must not bypass the v5 proof and cap
     // Cancel any existing backup before starting a new one
     if (_cancelToken != null) {
       stopForegroundBackup(reason: "restarting the backup");
@@ -254,6 +258,9 @@ class BackupNotifier extends StateNotifier<BackupState> {
   }
 
   Future<void> startBackupWithURLSession(String userId, Future<bool> remoteSync) async {
+    if (CurrentPlatform.isIOS) {
+      return;
+    }
     if (!mounted) {
       _logger.warning("Skip handleBackupResume (pre-call): notifier disposed");
       return;
@@ -288,6 +295,9 @@ class BackupNotifier extends StateNotifier<BackupState> {
   /// Fork (iOS): the app is leaving the foreground. Hand the next batch to the background URLSession
   /// and keep chaining batches as uploads finish, so backup continues after switching apps.
   Future<void> handOffToURLSession(String userId) async {
+    if (CurrentPlatform.isIOS) {
+      return;
+    }
     _backgroundUploadService.startChaining(userId);
     try {
       final added = await ForkNative.withBackgroundTime(

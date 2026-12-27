@@ -1,203 +1,204 @@
-// Fork (mandeep/photos): iOS two-way mirror between the iPhone library and the Immich server.
-//  1. server trash/delete -> one prompt -> one PhotoKit batch delete (iOS confirms once; Recently Deleted)
-//  2. (11 Nov) a delete in the native Photos app only frees phone storage: it never reaches the server.
-//     Deleting inside this app trashes on the server and removes the phone copy (upstream delete action).
-//  3. favourites both ways, last-seen value per asset so only real changes move
-import 'dart:convert';
-import 'dart:io';
+part of 'v5_sync.service.dart';
 
-import 'package:drift/drift.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:immich_mobile/data/db/main/database.dart';
-import 'package:immich_mobile/domain/models/store.model.dart';
-import 'package:immich_mobile/domain/services/library_link.service.dart';
-import 'package:immich_mobile/domain/utils/library_link_matcher.dart';
-import 'package:immich_mobile/domain/utils/mirror_sync_planner.dart';
-import 'package:immich_mobile/entities/store.entity.dart';
-import 'package:immich_mobile/extensions/platform_extensions.dart';
-import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
-import 'package:immich_mobile/repositories/asset_api.repository.dart';
-import 'package:immich_mobile/repositories/asset_media.repository.dart';
-import 'package:immich_mobile/routing/router.dart';
-import 'package:immich_mobile/utils/option.dart';
-import 'package:logging/logging.dart';
-import 'package:path_provider/path_provider.dart';
+/// A v4 metadata-join is not a v5 deletion receipt. Start a separate baseline
+/// per account/server and remember only live, unambiguous pairs. A failed load
+/// never turns an absent row into a delete or overwrites a corrupt state file.
+class _MirrorState {
+  final File file;
+  final String endpoint;
+  final Map<String, MirrorPair> pairs;
+  final Set<String> declined;
+  _MirrorState(this.file, this.endpoint, this.pairs, this.declined);
 
-final mirrorSyncServiceProvider = Provider(
-  (ref) => MirrorSyncService(
-    db: ref.watch(driftProvider),
-    assetApi: ref.watch(assetApiRepositoryProvider),
-    media: ref.watch(assetMediaRepositoryProvider),
-    contextGetter: () => ref.read(appRouterProvider).navigatorKey.currentContext,
-  ),
-);
+  static Future<_MirrorState> load(String owner, String endpoint) async {
+    final root = await getApplicationSupportDirectory();
+    final file = File(path.join(root.path, 'v5_mirror_${Uri.encodeComponent(owner)}.json'));
+    final state = _MirrorState(file, endpoint, {}, {});
+    if (!file.existsSync()) {
+      return state;
+    }
+    final data = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+    if (data['endpoint'] != endpoint) {
+      return state;
+    }
+    for (final entry in (data['pairs'] as Map<String, dynamic>).entries) {
+      final pair = MirrorPair.fromJson(entry.key, entry.value);
+      if (pair == null || !validContentDigest(pair.checksum)) {
+        throw const _Hold('Unreadable pair history; no sync.');
+      }
+      state.pairs[entry.key] = pair;
+    }
+    state.declined.addAll((data['declined'] as List).cast<String>());
+    return state;
+  }
 
-class MirrorSyncService {
-  static const _channel = MethodChannel('immich.fork/mirror');
-  final Logger _log = Logger('MirrorSyncService');
+  Future<void> save() async {
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(
+      jsonEncode({
+        'endpoint': endpoint,
+        'declined': declined.toList(),
+        'pairs': {for (final p in pairs.values) p.localId: p.toJson()},
+      }),
+      flush: true,
+    );
+    await tmp.rename(file.path);
+  }
+}
 
-  final Drift _db;
-  final AssetApiRepository _assetApi;
-  final AssetMediaRepository _media;
-  final BuildContext? Function() _contextGetter;
-  bool _running = false;
+extension _Mirror on _Pass {
+  Future<Map<String, Map>> inspect(List<String> ids) async {
+    check();
+    if (ids.isEmpty) {
+      return {};
+    }
+    final data = await _Pass.channel.invokeMapMethod<String, dynamic>('v5Inspect', {'ids': ids});
+    if (data == null) {
+      throw const _Hold('Could not check the phone library.');
+    }
+    return {for (final it in data.entries) it.key: it.value as Map};
+  }
 
-  MirrorSyncService({required this._db, required this._assetApi, required this._media, required this._contextGetter});
+  Future<V5Local?> localProof(String id) async {
+    final snap = (await inspect([id]))[id];
+    if (snap == null || snap['deletable'] != true) {
+      return null;
+    }
+    try {
+      return await withExport<V5Local?>(id, 32 * v5MiB, (file) async {
+        if (file.motion != null || file.modified != snap['modifiedMs']) {
+          return null;
+        }
+        return (id: id, checksum: file.checksum, modifiedMs: file.modified, deletable: true);
+      });
+    } on PlatformException {
+      return null;
+    }
+  }
 
-  MirrorOptions get _options => MirrorOptions(
-    serverDeletes: Store.get(StoreKey.mirrorServerDeletes, true),
-    phoneDeletes: false, // 11 Nov: native Photos deletes never reach the server
-    favorites: Store.get(StoreKey.mirrorFavorites, true),
+  Future<V5Removal> reviewPairs(List<V5Pair> pairs, String description) => checkedPhoneRemoval(
+    owner: user.id,
+    pairs: pairs,
+    current: () => current,
+    fullAccess: fullAccess,
+    readServer: remote,
+    readPhone: localProof,
+    confirm: () => confirm(
+      'Remove ${pairs.length} from this iPhone?',
+      '$description\n\nThe originals match server Trash. iOS will ask again and move them to Recently Deleted. Nothing will be purged.',
+      'Remove from iPhone',
+    ),
+    remove: (ids) => service.media.deleteAll(ids, reviewed: true),
+    existing: (ids) async => (await _Pass.channel.invokeListMethod<String>('existing', {'ids': ids}) ?? ids).toSet(),
   );
 
-  /// Run after a successful remote sync and hashing, on the main isolate.
-  Future<void> run() async {
-    if (!CurrentPlatform.isIOS || _running) {
+  Future<void> reviewBatch(_MirrorState state, List<V5Pair> pairs) async {
+    if (pairs.isEmpty) {
       return;
     }
-    final options = _options;
-    if (!options.serverDeletes && !options.favorites) {
-      return;
-    }
-    final user = Store.tryGet(StoreKey.currentUser);
-    if (user == null) {
-      return;
-    }
-    _running = true;
-    try {
-      final fullAccess = await _channel.invokeMethod<bool>('fullAccess') ?? false;
-      if (!fullAccess) {
-        _log.warning('Mirror skipped: no full photo library access');
-        return;
+    final labels = <String>[];
+    for (final p in pairs) {
+      final local = await db.localAssetRepository.getById(p.local);
+      if (local == null || local.checksum != p.checksum) {
+        throw const _Hold('Pair changed. Nothing removed from the phone.');
       }
-      await _run(user.id, options);
-    } catch (e, s) {
-      _log.severe('Mirror sync failed', e, s);
-    } finally {
-      _running = false;
+      labels.add('${local.name} · ${local.createdAt.toLocal().toString().substring(0, 16)}');
     }
+    final status = await reviewPairs(pairs, labels.join('\n'));
+    final ids = pairs.map((p) => p.local).toList();
+    if (status == V5Removal.removed) {
+      await db.localAssetRepository.deleteAssets(ids);
+      for (final id in ids) {
+        state.pairs.remove(id);
+        state.declined.remove(id);
+      }
+    } else if (status == V5Removal.declined) {
+      state.declined.addAll(ids); // dismissal or OS cancellation does NOT mean Keep
+    }
+    if (sameAccount) {
+      await state.save();
+    }
+    notes.add('Phone review: ${pairs.length} ${status.name}.');
   }
 
-  Future<void> _run(String userId, MirrorOptions options) async {
-    final state = await _loadState(userId);
-    final linked = await _linkedAssets(userId);
-    final localRows = await _db.customSelect('SELECT id, checksum FROM local_asset_entity').get();
-    final localChecksums = {for (final r in localRows) r.read<String>('id'): r.readNullable<String>('checksum')};
-    final remoteRows = await _db
-        .customSelect(
-          'SELECT id FROM remote_asset_entity WHERE owner_id = ?1',
-          variables: [Variable.withString(userId)],
-        )
-        .get();
-    final remoteIds = remoteRows.map((r) => r.read<String>('id')).toSet();
-
-    if (remoteIds.isEmpty && state.pairs.isNotEmpty) {
-      _log.warning('Mirror skipped: remote asset table is empty (sync reset?)');
-      return;
+  /// A deliberate in-app selection may trash only owned active server copies.
+  /// Never delete locally on a failed request. Even a success needs a live
+  /// per-pair server-trash readback and a separate iOS decision.
+  Future<void> trashSelection(List<String> ids, _MirrorState state) async {
+    if (ids.isEmpty || ids.length > v5DeleteLimit || ids.toSet().length != ids.length) {
+      throw const _Hold('Select 1–5 distinct backed-up photos. No deletion.');
     }
-
-    final plan = planMirror(
-      linked: linked,
-      previous: state.pairs,
-      localIdsInDb: localChecksums.keys.toSet(),
-      localChecksums: localChecksums,
-      remoteIdsInDb: remoteIds,
-      declined: state.declined,
-      options: options,
-    );
-    final next = Map<String, MirrorPair>.of(plan.nextState);
-
-    // Safety gate: pairs made from metadata (Link library) get server->phone deletes only after the 100-sample
-    // hash check passed.
-    final link = await LibraryLinkService.loadState(userId);
-    if (link.gate != LinkGateStatus.passed && link.linkedLocalIds.isNotEmpty) {
-      final held = plan.deleteOnPhone.where(link.linkedLocalIds.contains).length;
-      if (held > 0) {
-        _log.info('Mirror: $held server deletes held back for metadata-linked photos (hash check not passed)');
-        plan.deleteOnPhone.removeWhere(link.linkedLocalIds.contains);
+    await requireTrash();
+    final items = <String, V5Remote>{};
+    final paired = <V5Pair>[];
+    final labels = <String>[];
+    for (final id in ids) {
+      final r = await remote(id);
+      if (!r.eligible || r.trashed || !validContentDigest(r.checksum)) {
+        throw const _Hold('Protected, edited, Live or already trashed item. No deletion.');
       }
-    }
-
-    // 3. Favourites.
-    if (plan.serverFavorite.isNotEmpty) {
-      await _assetApi.update(plan.serverFavorite, isFavorite: const Option.some(true));
-      await _db.remoteAssetRepository.updateAssets(plan.serverFavorite, isFavorite: const Option.some(true));
-    }
-    if (plan.serverUnfavorite.isNotEmpty) {
-      await _assetApi.update(plan.serverUnfavorite, isFavorite: const Option.some(false));
-      await _db.remoteAssetRepository.updateAssets(plan.serverUnfavorite, isFavorite: const Option.some(false));
-    }
-    await _setPhoneFavorite(plan.phoneFavorite, true, next, state.pairs);
-    await _setPhoneFavorite(plan.phoneUnfavorite, false, next, state.pairs);
-
-    // 1. Server deletes -> one prompt -> one PhotoKit batch.
-    final declined = state.declined.where(localChecksums.containsKey).toSet();
-    if (plan.deleteOnPhone.isNotEmpty) {
-      final n = plan.deleteOnPhone.length;
-      final yes = await _ask('$n ${n == 1 ? 'photo' : 'photos'} deleted on the server: remove from this iPhone?');
-      if (yes) {
-        final deleted = await _media.deleteAll(plan.deleteOnPhone);
-        if (deleted.isNotEmpty) {
-          await _db.localAssetRepository.deleteAssets(deleted);
-          for (final id in deleted) {
-            next.remove(id);
-          }
+      items[id] = r;
+      labels.add((await info(id)).originalFileName);
+      final rows = await db.localAssetRepository.getByChecksum(r.checksum);
+      if (rows.length > 1) {
+        throw const _Hold('Multiple matching phone copies. No deletion.');
+      }
+      if (rows.isNotEmpty && rows.single != null) {
+        final local = rows.single!;
+        final before = await localProof(local.id);
+        if (before == null || before.checksum != r.checksum) {
+          throw const _Hold('Unverified phone copy. No deletion.');
         }
-      } else {
-        declined.addAll(plan.deleteOnPhone);
+        paired.add((local: local.id, remote: id, checksum: r.checksum));
       }
     }
-
-    await _saveState(userId, _MirrorState(next, declined));
+    if (await confirm(
+          'Move to server Trash?',
+          '${labels.join('\n')}\n\nOnly the server copies move first. Matched iPhone copies require another confirmation.',
+          'Trash on server',
+        ) !=
+        true) {
+      throw const _Hold('No deletion requested.');
+    }
+    await requireTrash();
+    for (final id in ids) {
+      if (await remote(id) != items[id]) {
+        throw const _Hold('Server selection changed. Stopped.');
+      }
+    }
+    check();
+    await request(service.assets.delete(ids, false));
+    for (final id in ids) {
+      final after = await remote(id);
+      if (!after.trashed || after.checksum != items[id]!.checksum) {
+        throw const _Hold('Trash not yet confirmed. Phone kept.');
+      }
+    }
+    await db.remoteAssetRepository.trash(ids);
+    notes.add('Server Trash confirmed: ${ids.length}.');
+    if (paired.isNotEmpty && Store.get(StoreKey.mirrorServerDeletes, true)) {
+      for (final p in paired) {
+        state.pairs[p.local] = MirrorPair(
+          localId: p.local,
+          remoteId: p.remote,
+          checksum: p.checksum,
+          favorite: state.pairs[p.local]?.favorite ?? false,
+        );
+      }
+      await state.save();
+      await reviewBatch(state, paired);
+    } else {
+      notes.add('No phone removal requested.');
+    }
   }
 
-  Future<void> _setPhoneFavorite(
-    List<String> localIds,
-    bool favorite,
-    Map<String, MirrorPair> next,
-    Map<String, MirrorPair> previous,
-  ) async {
-    if (localIds.isEmpty) {
-      return;
-    }
-    final changed =
-        (await _channel.invokeListMethod<String>('setFavorite', {'ids': localIds, 'favorite': favorite}) ?? []).toSet();
-    await _db.batch((batch) {
-      for (final id in changed) {
-        batch.customStatement('UPDATE local_asset_entity SET is_favorite = ? WHERE id = ?', [favorite ? 1 : 0, id]);
-      }
-    });
-    // Not applied (user refused or error): keep the old agreed value so it is retried, never flipped.
-    for (final id in localIds.where((id) => !changed.contains(id))) {
-      final old = previous[id];
-      final cur = next[id];
-      if (cur != null) {
-        next[id] = cur.copyWith(favorite: old?.favorite ?? !favorite);
-      }
-    }
-  }
-
-  Future<List<LinkedAsset>> _linkedAssets(String userId) async {
-    final rows = await _db
-        .customSelect(
-          '''
-          SELECT lae.id AS local_id, rae.id AS remote_id, lae.checksum AS checksum,
-                 lae.is_favorite AS local_fav, rae.is_favorite AS remote_fav,
-                 rae.deleted_at IS NOT NULL AS trashed
-          FROM local_asset_entity lae
-          INNER JOIN remote_asset_entity rae ON rae.checksum = lae.checksum AND rae.owner_id = ?1
-          WHERE lae.checksum IS NOT NULL
-          ''',
-          // 11 Nov: any phone asset with a checksum (hashed, or linked by Link library) is mirrored; Backup
-          // album selection is no longer required, so Backup can stay off.
-          variables: [Variable.withString(userId)],
-        )
-        .get();
-    return rows
-        .map(
-          (r) => LinkedAsset(
+  Future<void> mirror(_MirrorState state, {required bool review}) async {
+    progress(review ? 'Checking server Trash…' : 'Checking favourite changes…');
+    final rows = await db.customSelect(v5PairsSql, variables: [Variable.withString(user.id)]).get();
+    final linked = [
+      for (final r in rows)
+        if (validContentDigest(r.read<String>('checksum')))
+          LinkedAsset(
             localId: r.read<String>('local_id'),
             remoteId: r.read<String>('remote_id'),
             checksum: r.read<String>('checksum'),
@@ -205,72 +206,129 @@ class MirrorSyncService {
             remoteFavorite: r.read<bool>('remote_fav'),
             remoteTrashed: r.read<bool>('trashed'),
           ),
-        )
-        .toList();
-  }
-
-  Future<bool> _ask(String message) async {
-    final context = _contextGetter();
-    if (context == null || !context.mounted) {
-      return false;
+    ];
+    final remoteIds =
+        (await db
+                .customSelect(
+                  'SELECT id FROM remote_asset_entity WHERE owner_id = ?1',
+                  variables: [Variable.withString(user.id)],
+                )
+                .get())
+            .map((r) => r.read<String>('id'))
+            .toSet();
+    if (remoteIds.isEmpty) {
+      throw const _Hold('The server index is empty. No mirror changes.');
     }
-    final result = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Immich'),
-        content: Text(message),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Keep')),
-          TextButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('Remove')),
-        ],
-      ),
+    final local = {
+      for (final r in await db.customSelect('SELECT id, checksum FROM local_asset_entity').get())
+        r.read<String>('id'): r.readNullable<String>('checksum'),
+    };
+    final favorites = !review && Store.get(StoreKey.mirrorFavorites, true);
+    final deletes = Store.get(StoreKey.mirrorServerDeletes, true);
+    final plan = planMirror(
+      linked: linked,
+      previous: state.pairs,
+      localIdsInDb: local.keys.toSet(),
+      localChecksums: local,
+      remoteIdsInDb: remoteIds,
+      declined: state.declined,
+      options: MirrorOptions(serverDeletes: deletes, favorites: favorites),
     );
-    return result ?? false;
-  }
-
-  Future<File> _stateFile(String userId) async {
-    final dir = await getApplicationSupportDirectory();
-    return File('${dir.path}/mirror_state_$userId.json');
-  }
-
-  Future<_MirrorState> _loadState(String userId) async {
-    try {
-      final file = await _stateFile(userId);
-      if (!file.existsSync()) {
-        return _MirrorState({}, {});
+    final toServer = {...plan.serverFavorite, ...plan.serverUnfavorite};
+    final toPhone = {...plan.phoneFavorite, ...plan.phoneUnfavorite};
+    final changed = linked.where((a) => toServer.contains(a.remoteId) || toPhone.contains(a.localId)).toList();
+    final next = Map.of(plan.nextState);
+    // Do not advance a favourite until the write is confirmed. This also covers
+    // deferred pages, user cancellation, missing PhotoKit ids, and auth failure.
+    for (final a in changed) {
+      next.remove(a.localId);
+      final old = state.pairs[a.localId];
+      if (old != null) {
+        next[a.localId] = old;
       }
-      final json = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
-      final pairs = <String, MirrorPair>{};
-      (json['pairs'] as Map<String, dynamic>? ?? {}).forEach((k, v) {
-        final p = MirrorPair.fromJson(k, v);
-        if (p != null) {
-          pairs[k] = p;
-        }
-      });
-      final declined = (json['declined'] as List<dynamic>? ?? []).whereType<String>().toSet();
-      return _MirrorState(pairs, declined);
-    } catch (e) {
-      _log.warning('Mirror state unreadable, starting fresh', e);
-      return _MirrorState({}, {});
     }
+    state.pairs
+      ..clear()
+      ..addAll(next);
+    state.declined.retainAll(linked.where((a) => a.remoteTrashed).map((a) => a.localId));
+    check();
+    await state.save();
+    if (review) {
+      if (!deletes) {
+        throw const _Hold('Phone removal is off.');
+      }
+      final pending = plan.deleteOnPhone;
+      final snapshots = await inspect(pending.take(100).toList());
+      final targets = [
+        for (final id in pending.take(100))
+          if (snapshots[id]?['deletable'] == true)
+            (local: id, remote: state.pairs[id]!.remoteId, checksum: state.pairs[id]!.checksum),
+      ];
+      final batch = targets.take(v5DeleteLimit).toList();
+      notes.add(
+        '${pending.length} previously active pairs now in server Trash; ${batch.length} selected for verification.',
+      );
+      await reviewBatch(state, batch);
+      return;
+    }
+    if (plan.deleteOnPhone.isNotEmpty) {
+      notes.add('${plan.deleteOnPhone.length} pending Trash reviews. Phone untouched.');
+    }
+    if (!favorites) {
+      return;
+    }
+    final batch = changed.take(v5FavoriteLimit).toList();
+    final phone = await inspect(batch.map((a) => a.localId).toList());
+    var applied = 0;
+    final phoneBatches = <bool, List<LinkedAsset>>{true: [], false: []};
+    for (final a in batch) {
+      check();
+      if (phone[a.localId]?['favorite'] != a.localFavorite) {
+        continue;
+      }
+      final currentServer = await info(a.remoteId);
+      if (currentServer.checksum != a.checksum ||
+          currentServer.isTrashed ||
+          currentServer.isFavorite != a.remoteFavorite) {
+        continue;
+      }
+      final desired = plan.nextState[a.localId]!.favorite;
+      if (toPhone.contains(a.localId)) {
+        phoneBatches[desired]!.add(a);
+        continue;
+      }
+      await request(service.assets.update([a.remoteId], isFavorite: Option.some(desired)));
+      final after = await info(a.remoteId);
+      if (!after.isTrashed && after.checksum == a.checksum && after.isFavorite == desired) {
+        await db.remoteAssetRepository.updateAssets([a.remoteId], isFavorite: Option.some(desired));
+        state.pairs[a.localId] = plan.nextState[a.localId]!;
+        applied++;
+      }
+    }
+    for (final entry in phoneBatches.entries) {
+      if (entry.value.isEmpty) {
+        continue;
+      }
+      check();
+      final ids = entry.value.map((a) => a.localId).toList();
+      final wrote =
+          await _Pass.channel.invokeListMethod<String>('setFavorite', {'ids': ids, 'favorite': entry.key}) ?? [];
+      if (!sameAccount) {
+        throw const _Hold('Account changed.');
+      }
+      for (final a in entry.value.where((a) => wrote.contains(a.localId))) {
+        await db.customUpdate(
+          'UPDATE local_asset_entity SET is_favorite = ? WHERE id = ? AND checksum = ?',
+          variables: [Variable.withBool(entry.key), Variable.withString(a.localId), Variable.withString(a.checksum)],
+          updates: {db.localAssetEntity},
+        );
+        state.pairs[a.localId] = plan.nextState[a.localId]!;
+        applied++;
+      }
+    }
+    if (sameAccount) {
+      await state.save();
+    }
+    notes.add('Favourites: $applied confirmed, ${changed.length - applied} deferred.');
   }
-
-  Future<void> _saveState(String userId, _MirrorState state) async {
-    final file = await _stateFile(userId);
-    final tmp = File('${file.path}.tmp');
-    await tmp.writeAsString(
-      jsonEncode({
-        'pairs': {for (final p in state.pairs.values) p.localId: p.toJson()},
-        'declined': state.declined.toList(),
-      }),
-    );
-    await tmp.rename(file.path);
-  }
-}
-
-class _MirrorState {
-  final Map<String, MirrorPair> pairs;
-  final Set<String> declined;
-
-  _MirrorState(this.pairs, this.declined);
 }

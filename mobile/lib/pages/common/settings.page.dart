@@ -2,6 +2,7 @@ import 'package:auto_route/auto_route.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart' hide Store;
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/routing/router.dart';
 import 'package:immich_mobile/widgets/settings/advanced_settings.dart';
@@ -60,7 +61,15 @@ enum SettingSection {
     SettingSection.advanced => const AdvancedSettings(),
     SettingSection.assetViewer => const AssetViewerSettings(),
     SettingSection.backup => const BackupSettings(),
-    SettingSection.freeUpSpace => const FreeUpSpaceSettings(),
+    SettingSection.freeUpSpace =>
+      CurrentPlatform.isIOS
+          ? const ListTile(
+              title: Text('Automatic cleanup is off'),
+              subtitle: Text(
+                'After checking a backup, use Photos to remove only the phone copy. Use Backup to review server Trash.',
+              ),
+            )
+          : const FreeUpSpaceSettings(),
     SettingSection.languages => const LanguageSettings(),
     SettingSection.networking => const NetworkingSettings(),
     SettingSection.notifications => const NotificationSetting(),

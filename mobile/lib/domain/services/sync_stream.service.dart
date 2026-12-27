@@ -57,6 +57,18 @@ class SyncStreamService {
   bool get isCancelled => _cancellation?.isCompleted ?? false;
 
   Future<bool> sync() async {
+    if (CurrentPlatform.isIOS) {
+      // A pooled isolate may outlive a sign-out. Do not start sync or change
+      // migration acknowledgements against an empty or different endpoint.
+      final endpoint = Store.tryGet(StoreKey.serverEndpoint);
+      if (Store.tryGet(StoreKey.currentUser) == null ||
+          endpoint == null ||
+          endpoint.isEmpty ||
+          _api.apiClient.basePath != endpoint) {
+        _logger.warning('Phone sync held until the current account is ready');
+        return false;
+      }
+    }
     _logger.info("Remote sync request for user");
     final serverVersion = await _api.serverInfoApi.getServerVersion();
     if (serverVersion == null) {

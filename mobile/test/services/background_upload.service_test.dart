@@ -50,6 +50,7 @@ void main() {
   setUp(() {
     mockUploadRepository = MockUploadRepository();
     mockStorageRepository = MockStorageRepository();
+    when(() => mockStorageRepository.isAssetAvailableLocally(any())).thenAnswer((_) async => true);
     mockLocalAssetRepository = MockLocalAssetRepository();
     mockBackupRepository = MockBackupRepository();
     mockAssetMediaRepository = MockAssetMediaRepository();
@@ -431,6 +432,8 @@ void main() {
       final task = await sut.getUploadTask(asset);
       onStatus(TaskStatusUpdate(task!, TaskStatus.complete, null, '{"id": "remote"}'));
 
+      // The retry record is written asynchronously before stacking the uploaded item.
+      await untilCalled(() => mockAssetService.stackEditedUpload(asset.id, 'remote', 'sha'));
       verify(() => mockAssetService.stackEditedUpload(asset.id, 'remote', 'sha')).called(1);
       verifyNoMoreInteractions(mockAssetService);
     });
@@ -456,8 +459,30 @@ void main() {
       onStatus(TaskStatusUpdate(video!, TaskStatus.complete, null, '{"id": "video"}'));
       onStatus(TaskStatusUpdate(still!, TaskStatus.complete, null, '{"id": "still"}'));
 
+      await untilCalled(() => mockAssetService.stackEditedUpload(asset.id, 'still', 'sha'));
       verify(() => mockAssetService.stackEditedUpload(asset.id, 'still', 'sha')).called(1);
       verifyNoMoreInteractions(mockAssetService);
+    });
+
+    test('iOS ignores a stale completion and does not start or refill an old backup', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final asset = LocalAssetStub.image1.copyWith(checksum: 'sha');
+      final mockEntity = MockAssetEntity();
+      when(() => mockEntity.isLivePhoto).thenReturn(false);
+      when(() => mockStorageRepository.getAssetEntityForAsset(asset)).thenAnswer((_) async => mockEntity);
+      when(() => mockStorageRepository.getFileForAsset(asset.id)).thenAnswer((_) async => File('test.jpg'));
+      when(() => mockAssetMediaRepository.getOriginalFilename(asset.id)).thenAnswer((_) async => 'test.jpg');
+      final void Function(TaskStatusUpdate) onStatus = verify(
+        () => mockUploadRepository.onUploadStatus = captureAny(),
+      ).captured.first;
+      final task = await sut.getUploadTask(asset);
+      onStatus(TaskStatusUpdate(task!, TaskStatus.complete, null, '{"id": "remote"}'));
+      expect(await sut.uploadBackupCandidates('test'), 0);
+      await Future<void>.delayed(Duration.zero);
+      verifyZeroInteractions(mockAssetService);
+      verifyZeroInteractions(mockBackupRepository);
+      verifyNever(() => mockUploadRepository.enqueueBackgroundAll(any()));
     });
   });
 }

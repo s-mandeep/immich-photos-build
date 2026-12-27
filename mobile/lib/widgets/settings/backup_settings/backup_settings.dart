@@ -7,9 +7,9 @@ import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/config/app_config.dart';
 import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
-import 'package:immich_mobile/domain/services/library_link.service.dart';
 import 'package:immich_mobile/domain/services/sync_linked_album.service.dart';
 import 'package:immich_mobile/domain/utils/mirror_sync_planner.dart';
+import 'package:immich_mobile/domain/utils/v5_guard.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
@@ -20,11 +20,9 @@ import 'package:immich_mobile/providers/infrastructure/platform.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
 import 'package:immich_mobile/services/app_settings.service.dart';
-import 'package:immich_mobile/utils/fork_native.dart';
 import 'package:immich_mobile/utils/hooks/app_settings_update_hook.dart';
+import 'package:immich_mobile/widgets/settings/backup_settings/v5_panel.dart';
 import 'package:immich_ui/immich_ui.dart';
-import 'package:share_plus/share_plus.dart';
-import 'package:wakelock_plus/wakelock_plus.dart';
 
 /// Fork (mandeep/photos): "Back up photos from" date. Older assets are never uploaded.
 class _BackupFromDateSetting extends HookWidget {
@@ -39,7 +37,11 @@ class _BackupFromDateSetting extends HookWidget {
       await Store.put(StoreKey.backupFromDateMs, value);
     }
 
-    final from = fromMs.value > 0 ? DateTime.fromMillisecondsSinceEpoch(fromMs.value) : null;
+    final from = CurrentPlatform.isIOS
+        ? v5Cutoff(DateTime.now(), fromMs.value)
+        : fromMs.value > 0
+        ? DateTime.fromMillisecondsSinceEpoch(fromMs.value)
+        : null;
     final label = from == null
         ? 'All photos (no date filter)'
         : '${from.year}-${from.month.toString().padLeft(2, '0')}-${from.day.toString().padLeft(2, '0')} onwards';
@@ -50,7 +52,9 @@ class _BackupFromDateSetting extends HookWidget {
         children: [
           SettingListTile(
             title: label,
-            subtitle: 'Photos and videos taken before this date are not uploaded.',
+            subtitle: CurrentPlatform.isIOS
+                ? 'New media uploads only. Default is 14 days back, including that whole day.'
+                : 'Photos and videos taken before this date are not uploaded.',
             onTap: () async {
               final now = DateTime.now();
               final picked = await showDatePicker(
@@ -71,7 +75,7 @@ class _BackupFromDateSetting extends HookWidget {
                 onPressed: () => save(startOfYear(DateTime.now()).millisecondsSinceEpoch),
                 child: const Text('Only this year'),
               ),
-              TextButton(onPressed: () => save(0), child: const Text('Clear')),
+              TextButton(onPressed: () => save(0), child: Text(CurrentPlatform.isIOS ? 'Last 14 days' : 'Clear')),
             ],
           ),
         ],
@@ -92,114 +96,23 @@ class _MirrorSettings extends HookWidget {
       children: [
         SettingsSwitchListTile(
           valueNotifier: serverDeletes,
-          title: 'Server deletes reach this iPhone',
-          subtitle: 'Asks once, then removes the photos (they go to Recently Deleted).',
+          title: 'Allow reviewed server removals',
+          subtitle:
+              'Only previously paired items confirmed in server Trash. A missing row never triggers a delete. Five per review; iOS asks separately.',
         ),
         const ListTile(
           title: Text('Deleting in the iPhone Photos app'),
           subtitle: Text(
-            'Only frees space on this iPhone. Server and archive copies stay. Delete in this app to remove a photo everywhere.',
+            'Native Photos deletions stay local to this sync. Immich trash is reversible. An archive copy is not erased immediately.',
           ),
         ),
-        const _LinkLibraryTile(),
         SettingsSwitchListTile(
           valueNotifier: favorites,
           title: 'Sync favourites both ways',
-          subtitle: 'The latest favourite change on either side wins.',
+          subtitle:
+              'On a manual pass: first link keeps either star. After that, only actual changes move; phone wins a tie.',
         ),
       ],
-    );
-  }
-}
-
-/// Fork (mandeep/photos), 11 Nov: pair the iPhone library with the server by metadata (no hashing, no iCloud
-/// downloads), then copy phone albums and Favourites to the server. Backup is not touched.
-class _LinkLibraryTile extends HookConsumerWidget {
-  const _LinkLibraryTile();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final running = useState(false);
-    final status = useState('');
-    final gate = useState('');
-
-    Future<void> refresh() async {
-      final user = Store.tryGet(StoreKey.currentUser);
-      if (user == null) {
-        return;
-      }
-      final state = await LibraryLinkService.loadState(user.id);
-      gate.value = state.gateText;
-      if (status.value.isEmpty) {
-        status.value = state.summary;
-      }
-    }
-
-    useEffect(() {
-      unawaited(refresh());
-      return null;
-    }, const []);
-
-    Future<void> run() async {
-      running.value = true;
-      // photos-v4: keep the screen from auto-locking while linking, and ask iOS for background time if the
-      // phone is locked or the app is left anyway. The pass is additive and remembers created albums, so if
-      // iOS still stops it, tapping Link library again resumes without duplicates.
-      unawaited(WakelockPlus.enable());
-      try {
-        // Make sure the app's copy of the server and phone libraries is current first.
-        status.value = 'Syncing with the server...';
-        final sync = ref.read(backgroundSyncProvider);
-        await sync.syncLocal();
-        await sync.syncRemote();
-        await ForkNative.withBackgroundTime(() => ref.read(libraryLinkServiceProvider).link((s) => status.value = s));
-      } catch (e) {
-        status.value = 'Link failed: $e (tap Link library again to resume; nothing is duplicated)';
-      } finally {
-        unawaited(WakelockPlus.disable());
-        running.value = false;
-        await refresh();
-      }
-    }
-
-    Future<void> share() async {
-      final file = await LibraryLinkService.reportFile();
-      if (!file.existsSync() || !context.mounted) {
-        return;
-      }
-      final size = MediaQuery.of(context).size;
-      await Share.shareXFiles(
-        [XFile(file.path)],
-        text: 'Immich link report',
-        sharePositionOrigin: Rect.fromPoints(Offset.zero, Offset(size.width / 3, size.height)),
-      );
-    }
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('Link library', style: TextStyle(fontWeight: FontWeight.bold)),
-          const Text(
-            'Pairs this iPhone\'s photos with the server copies by name, date and size (no downloads, '
-            'Backup stays off), then copies all your albums (own, shared, synced, Selfies, Screenshots, Videos...) and Favourites to the server. (photos-v4)',
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              ElevatedButton(
-                onPressed: running.value ? null : run,
-                child: Text(running.value ? 'Linking...' : 'Link library'),
-              ),
-              const SizedBox(width: 12),
-              TextButton(onPressed: running.value ? null : share, child: const Text('Share report')),
-            ],
-          ),
-          if (status.value.isNotEmpty) Text(status.value),
-          if (gate.value.isNotEmpty) Text(gate.value, style: const TextStyle(fontStyle: FontStyle.italic)),
-        ],
-      ),
     );
   }
 }
@@ -209,6 +122,19 @@ class BackupSettings extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (CurrentPlatform.isIOS) {
+      return const SettingsSubPageScaffold(
+        settings: [
+          SettingGroupTitle(title: 'iPhone mirror · photos-v5', icon: Icons.sync_alt),
+          V5Panel(),
+          Divider(),
+          SettingGroupTitle(title: 'Back up photos from', icon: Icons.date_range),
+          _BackupFromDateSetting(),
+          Divider(),
+          _MirrorSettings(),
+        ],
+      );
+    }
     return SettingsSubPageScaffold(
       settings: [
         SettingGroupTitle(title: context.t.network_requirements, icon: Icons.cell_tower),
@@ -227,11 +153,6 @@ class BackupSettings extends StatelessWidget {
         const Divider(),
         const SettingGroupTitle(title: 'Back up photos from', icon: Icons.date_range),
         const _BackupFromDateSetting(),
-        if (CurrentPlatform.isIOS) ...[
-          const Divider(),
-          const SettingGroupTitle(title: 'iPhone mirror', icon: Icons.sync_alt),
-          const _MirrorSettings(),
-        ],
       ],
     );
   }

@@ -4,6 +4,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/infrastructure/repositories/local_album.repository.dart';
 import 'package:immich_mobile/infrastructure/repositories/remote_album.repository.dart';
 import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
@@ -38,6 +39,9 @@ class SyncLinkedAlbumService {
   final _log = Logger("SyncLinkedAlbumService");
 
   Future<void> syncLinkedAlbums(String userId, {Completer<void>? cancellation}) async {
+    if (CurrentPlatform.isIOS) {
+      return;
+    }
     final selectedAlbums = await _localAlbumRepository.getBackupAlbums();
 
     await Future.wait(
@@ -70,6 +74,9 @@ class SyncLinkedAlbumService {
   }
 
   Future<void> manageLinkedAlbums(List<LocalAlbum> localAlbums, String ownerId) async {
+    if (CurrentPlatform.isIOS) {
+      return;
+    }
     try {
       for (final album in localAlbums) {
         await _processLocalAlbum(album, ownerId);

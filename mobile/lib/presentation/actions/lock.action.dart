@@ -21,6 +21,10 @@ final _stateProvider = Provider.family.autoDispose<_State?, ActionSource>((ref, 
 
   final shouldLock = assets.locked(isLocked: false).isNotEmpty;
   final targets = assets.locked(isLocked: !shouldLock);
+  // The stock Lock action also deletes the phone copy, outside Trash review.
+  if (CurrentPlatform.isIOS && shouldLock && targets.any((asset) => asset.localId != null)) {
+    return null;
+  }
   return (
     shouldLock: shouldLock,
     assetIds: targets.map((asset) => asset.id).toList(growable: false),

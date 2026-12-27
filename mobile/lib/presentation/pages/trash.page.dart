@@ -2,6 +2,7 @@ import 'package:auto_route/auto_route.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/widgets/action_buttons/base_action_button.widget.dart';
 import 'package:immich_mobile/presentation/widgets/bottom_sheet/trash_bottom_sheet.widget.dart';
@@ -108,19 +109,20 @@ class _TrashKebabMenu extends ConsumerWidget {
         padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(vertical: 6)),
       ),
       menuChildren: [
-        BaseActionButton(
-          label: context.t.empty_trash,
-          iconData: Icons.delete_forever_outlined,
-          onPressed: () => _confirmAndRun(
-            context,
-            ref,
-            title: context.t.empty_trash,
-            content: context.t.empty_trash_confirmation,
-            action: ref.read(actionProvider.notifier).emptyTrash,
-            successMsg: (count) => context.t.assets_permanently_deleted_count(count: count),
+        if (!CurrentPlatform.isIOS)
+          BaseActionButton(
+            label: context.t.empty_trash,
+            iconData: Icons.delete_forever_outlined,
+            onPressed: () => _confirmAndRun(
+              context,
+              ref,
+              title: context.t.empty_trash,
+              content: context.t.empty_trash_confirmation,
+              action: ref.read(actionProvider.notifier).emptyTrash,
+              successMsg: (count) => context.t.assets_permanently_deleted_count(count: count),
+            ),
+            menuItem: true,
           ),
-          menuItem: true,
-        ),
         BaseActionButton(
           label: context.t.restore_all,
           iconData: Icons.restore_outlined,

@@ -155,6 +155,37 @@ bool isAlbumExcluded(PhoneAlbumMeta a) =>
 
 String albumKey(String name) => name.trim().toLowerCase();
 
+/// v5 does not guess between same-named destinations, or silently add private
+/// photos to an album shared by its owner. Null = hold; '' = safe to propose a
+/// new private album. Re-read the server catalog on every pass, including retry
+/// after a lost create response, rather than trusting a stale ID from the phone.
+typedef V5Destination = ({String id, String name, bool privateOwned});
+
+Map<String, String> v5AlbumTargets(List<PhoneAlbumMeta> phone, List<V5Destination> server) {
+  final catalog = <String, String>{};
+  final sources = <String, List<PhoneAlbumMeta>>{};
+  final destinations = <String, List<V5Destination>>{};
+  for (final a in phone) {
+    if (!isAlbumExcluded(a) && a.name.trim().isNotEmpty) {
+      sources.putIfAbsent(albumKey(a.name), () => []).add(a);
+    }
+  }
+  for (final a in server) {
+    destinations.putIfAbsent(albumKey(a.name), () => []).add(a);
+  }
+  for (final source in sources.entries) {
+    if (source.value.length != 1) {
+      continue;
+    }
+    final matches = destinations[source.key] ?? [];
+    if (matches.length > 1 || (matches.isNotEmpty && !matches.single.privateOwned)) {
+      continue;
+    }
+    catalog[source.value.single.id] = matches.isEmpty ? '' : matches.single.id;
+  }
+  return catalog;
+}
+
 /// [remoteOf]: phone asset id -> matched server asset id (library assets and resolved album-only assets).
 /// [iCloudOnlyIds]: phone assets whose original is not on the phone. [ambiguousIds]: matcher said ambiguous.
 /// [notInLibraryIds]: album-only assets (shared / synced) that could not be resolved.

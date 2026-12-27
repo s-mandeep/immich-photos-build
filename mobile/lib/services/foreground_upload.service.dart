@@ -108,22 +108,12 @@ class ForegroundUploadService {
     UploadCallbacks callbacks = const UploadCallbacks(),
     bool useSequentialUpload = false,
   }) async {
+    if (CurrentPlatform.isIOS) {
+      return;
+    }
     var candidates = await _backupRepository.getCandidates(userId);
     if (candidates.isEmpty) {
       return;
-    }
-
-    // Fork: skip assets the background URLSession still has queued from a hand-off.
-    if (CurrentPlatform.isIOS) {
-      try {
-        final queued = {
-          for (final group in [kBackupGroup, kBackupLivePhotoGroup])
-            ...(await _uploadRepository.getActiveTasks(group)).map((t) => t.taskId),
-        };
-        candidates = candidates.where((asset) => !queued.contains(asset.id)).toList();
-      } catch (error) {
-        _logger.warning('Could not read the background upload queue: $error');
-      }
     }
 
     // Fork: assets that failed recently wait for their retry time instead of taking a worker.
@@ -155,6 +145,9 @@ class ForegroundUploadService {
   /// Fork: uploads the motion parts of Live Photos whose stills went up alone, once their retry time has
   /// come, and links each to its still on the server. A failure backs off further.
   Future<void> retryPendingMotionParts(Completer<void>? cancelToken) async {
+    if (CurrentPlatform.isIOS) {
+      return;
+    }
     final retry = UploadRetryTracker.instance;
     for (final assetId in retry.motionRetriesDue()) {
       if (shouldAbortUpload || (cancelToken?.isCompleted ?? false)) {
@@ -263,6 +256,12 @@ class ForegroundUploadService {
     if (localAssets.isEmpty) {
       return;
     }
+    if (CurrentPlatform.isIOS) {
+      for (final asset in localAssets) {
+        callbacks.onError?.call(asset.id, 'Use the verified foreground pass in Settings > Backup.');
+      }
+      return;
+    }
 
     await _executeWithWorkerPool<LocalAsset>(
       items: localAssets,
@@ -280,6 +279,12 @@ class ForegroundUploadService {
     void Function(String fileId, String errorMessage)? onError,
   }) async {
     if (files.isEmpty) {
+      return;
+    }
+    if (CurrentPlatform.isIOS) {
+      for (final file in files) {
+        onError?.call(p.hash(file.path).toString(), 'Use the verified foreground pass in Settings > Backup.');
+      }
       return;
     }
     await _executeWithWorkerPool<File>(

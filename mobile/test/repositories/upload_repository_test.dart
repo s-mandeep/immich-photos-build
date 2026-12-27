@@ -40,6 +40,11 @@ void main() {
     file = File('${Directory.systemTemp.createTempSync().path}/photo.jpg')..writeAsStringSync('bytes');
   });
 
+  tearDownAll(() async {
+    await file.delete();
+    await file.parent.delete();
+  });
+
   setUp(() {
     client = _MockHttpClient();
     sut = UploadRepository();
@@ -80,6 +85,21 @@ void main() {
     expect(result.isSuccess, isTrue);
     expect(result.remoteAssetId, 'remote-1');
     verify(() => client.send(any())).called(2);
+  });
+
+  test('a v5 upload with an unknown outcome is not resent', () async {
+    stubSend((attempt) => throw http.ClientException('Lost acknowledgement'));
+    final result = await sut.uploadFile(
+      file: file,
+      originalFileName: 'photo.jpg',
+      fields: const {'deviceAssetId': 'test'},
+      cancelToken: null,
+      logContext: 'fixture',
+      httpClient: client,
+      retryTransport: false,
+    );
+    expect(result.isSuccess, isFalse);
+    verify(() => client.send(any())).called(1);
   });
 
   test('a second transport failure is an error, no third send', () async {

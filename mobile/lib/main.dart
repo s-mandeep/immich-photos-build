@@ -120,6 +120,18 @@ Future<void> initApp() async {
     iOSConfig: [(Config.holdingQueue, false)],
   );
 
+  if (Platform.isIOS) {
+    // Old URLSession uploads can survive an update. Retire only the two automatic
+    // backup groups before tracking callbacks; never clear user downloads/files.
+    for (final group in [kBackupGroup, kBackupLivePhotoGroup]) {
+      try {
+        await FileDownloader().reset(group: group).timeout(const Duration(seconds: 8));
+      } catch (_) {
+        log.warning('Old iOS backup queue could not be cancelled; v5 will recheck before writing');
+      }
+    }
+  }
+
   await FileDownloader().trackTasksInGroup(kDownloadGroupLivePhoto, markDownloadedComplete: false);
 
   unawaited(FileDownloader().trackTasks());
@@ -240,7 +252,8 @@ class ImmichAppState extends ConsumerState<ImmichApp> with WidgetsBindingObserve
     unawaited(initApp().then((_) => dPrint(() => "App Init Completed")));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // needs to be delayed so that EasyLocalization is working
-      unawaited(ref.read(backgroundWorkerFgServiceProvider).enable());
+      final worker = ref.read(backgroundWorkerFgServiceProvider);
+      unawaited(Platform.isIOS ? worker.disable() : worker.enable());
       if (Platform.isAndroid) {
         unawaited(
           ref

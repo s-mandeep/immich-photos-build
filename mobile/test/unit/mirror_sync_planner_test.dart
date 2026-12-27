@@ -89,9 +89,34 @@ void main() {
       expect(plan.deleteOnPhone, isEmpty);
     });
 
-    test('permanent server delete with unchanged phone copy asks to delete', () {
+    test('a missing server row is not proof of a delete even for unchanged bytes', () {
       final plan = _plan(previous: [_pair('1')], local: {'1'}, checksums: {'1': 'c1'}, remote: {});
-      expect(plan.deleteOnPhone, ['1']);
+      expect(plan.deleteOnPhone, isEmpty);
+      expect(plan.nextState['1']!.remoteId, 'r1');
+    });
+
+    test('no retrospective deletion on first sighting, remap, or duplicate bytes', () {
+      final lone = _linked('1', trashed: true);
+      final first = _plan(linked: [lone]);
+      expect(first.deleteOnPhone, isEmpty);
+      expect(first.nextState, isEmpty);
+      expect(
+        _plan(
+          linked: [lone],
+          previous: [_pair('1', checksum: 'changed')],
+        ).deleteOnPhone,
+        isEmpty,
+      );
+      expect(
+        _plan(
+          linked: [
+            lone,
+            _linked('2', checksum: 'c1'),
+          ],
+          previous: [_pair('1')],
+        ).deleteOnPhone,
+        isEmpty,
+      );
     });
 
     test('permanent server delete of an edited phone copy is ignored', () {

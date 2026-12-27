@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/log.service.dart';
-import 'package:immich_mobile/domain/services/mirror_sync.service.dart';
+import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/providers/auth.provider.dart';
@@ -90,6 +90,8 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
       _log.info("Using server URL: $endpoint");
 
       await _ref.read(serverInfoProvider.notifier).getServerVersion();
+    } else if (CurrentPlatform.isIOS) {
+      return; // no authenticated user: do not start a sync or restart pending work
     }
 
     if (!_shouldContinueOperation()) {
@@ -145,11 +147,14 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
       ]);
       _ref.invalidate(memoryLaneProvider);
       _ref.invalidate(allMemoriesProvider);
+      // v5: only refresh indexes on resume. No background handoff, cloud-id batch,
+      // bulk hash, linked-album writes, automatic deletion or concurrent upload starts.
+      if (CurrentPlatform.isIOS) {
+        return;
+      }
       if (syncSuccess) {
         await Future.wait([
           _safeRun(backgroundManager.hashAssets, "hashAssets").then((_) async {
-            // Fork: iOS two-way mirror (deletes and favourites) once hashes are current
-            await _safeRun(() => _ref.read(mirrorSyncServiceProvider).run(), "mirrorSync");
             unawaited(_resumeBackup());
           }),
           _resumeBackup(),
@@ -194,6 +199,9 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
 
   Future<void> handleAppPause() async {
     state = AppLifeCycleEnum.paused;
+    if (CurrentPlatform.isIOS) {
+      V5SyncService.cancelActive();
+    }
     _wasPaused = true;
     _log.info("App paused");
 
@@ -226,12 +234,6 @@ class AppLifeCycleNotifier extends StateNotifier<AppLifeCycleEnum> {
   Future<void> _performPause() {
     if (_ref.read(authProvider).isAuthenticated) {
       _ref.read(backupProvider.notifier).stopForegroundBackup(reason: "the app being sent to the background");
-      // Fork: on iOS hand the rest of the backup to the background URLSession so it keeps going.
-      final currentUser = Store.tryGet(StoreKey.currentUser);
-      if (CurrentPlatform.isIOS && currentUser != null && _ref.read(appConfigProvider).backup.enabled) {
-        unawaited(_ref.read(backupProvider.notifier).handOffToURLSession(currentUser.id));
-      }
-
       _ref.read(websocketProvider.notifier).disconnect();
     }
 

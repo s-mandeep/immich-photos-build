@@ -22,7 +22,9 @@ class SettingsRepository extends CachedKeyValueRepository<SettingsKey, AppConfig
   }
 
   static Future<SettingsRepository> ensureInitialized(Drift db) async {
-    if (_instance == null) {
+    // A reused worker has already closed the old Drift connection. Never use
+    // stale account, backup or endpoint preferences against a new database.
+    if (!identical(_instance?._db, db)) {
       final instance = SettingsRepository._(db);
       await instance.refresh();
       _instance = instance;

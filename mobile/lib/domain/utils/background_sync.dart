@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:immich_mobile/domain/utils/migrate_cloud_ids.dart' as m;
 import 'package:immich_mobile/domain/utils/sync_linked_album.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/providers/infrastructure/sync.provider.dart';
 import 'package:immich_mobile/utils/isolate.dart';
 import 'package:worker_manager/worker_manager.dart';
@@ -97,6 +98,33 @@ class BackgroundSyncManager {
     }
   }
 
+  Future<void> syncLocalChecked() async {
+    // Do not reuse a potentially incomplete, non-strict lifecycle pass. Wait for
+    // it to unwind first; cancellation or a failed PhotoKit read stops v5.
+    final ongoing = _deviceAlbumSyncTask;
+    if (ongoing != null) {
+      await ongoing.future;
+    }
+    final task = runInIsolateGentle<bool>(
+      computation: (ref) async {
+        await ref.read(localSyncServiceProvider).sync(strict: true);
+        return true;
+      },
+      debugLabel: 'local-sync-v5',
+    );
+    _deviceAlbumSyncTask = task;
+    try {
+      // runInIsolateGentle translates an exception to null, not a failed Future.
+      if (await task.future != true) {
+        throw StateError('Phone index refresh failed');
+      }
+    } finally {
+      if (identical(_deviceAlbumSyncTask, task)) {
+        _deviceAlbumSyncTask = null;
+      }
+    }
+  }
+
   // No need to cancel the task, as it can also be run when the user logs out
   Future<void> syncLocal({bool full = false}) {
     if (_deviceAlbumSyncTask != null) {
@@ -132,6 +160,9 @@ class BackgroundSyncManager {
   }
 
   Future<void> hashAssets() {
+    if (CurrentPlatform.isIOS) {
+      return Future.value();
+    } // v5 hashes only the selected finite batch
     if (_hashTask != null) {
       return _hashTask!.future.catchError((_) {}, test: (error) => error is CanceledError);
     }
@@ -237,6 +268,9 @@ class BackgroundSyncManager {
   }
 
   Future<void> syncLinkedAlbum() {
+    if (CurrentPlatform.isIOS) {
+      return Future.value();
+    } // includes websocket callbacks
     if (_linkedAlbumSyncTask != null) {
       return _linkedAlbumSyncTask!.future.catchError((_) {}, test: (error) => error is CanceledError);
     }
@@ -256,6 +290,9 @@ class BackgroundSyncManager {
   }
 
   Future<void> syncCloudIds() {
+    if (CurrentPlatform.isIOS) {
+      return Future.value();
+    }
     if (_cloudIdSyncTask != null) {
       return _cloudIdSyncTask!.future;
     }

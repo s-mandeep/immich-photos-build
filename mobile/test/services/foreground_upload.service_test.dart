@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:drift/drift.dart' hide isNotNull, isNull;
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immich_mobile/data/db/main/database.dart';
@@ -105,6 +107,22 @@ void main() {
     return captured;
   }
 
+  test('iOS manual, share and backup paths cannot bypass the bounded, verified pass', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final errors = <String>[];
+    await sut.uploadManual([
+      LocalAssetStub.image1,
+    ], callbacks: UploadCallbacks(onError: (_, reason) => errors.add(reason)));
+    await sut.uploadShareIntent([File('never-open.jpg')], onError: (_, reason) => errors.add(reason));
+    await sut.uploadCandidates('test', Completer<void>());
+    await sut.retryPendingMotionParts(null);
+    expect(errors, hasLength(2));
+    verifyZeroInteractions(mockBackupRepository);
+    verifyZeroInteractions(mockUploadRepository);
+    verifyZeroInteractions(mockStorageRepository);
+  });
+
   group('uploadSingleAsset', () {
     test('should upload the motion part hidden and keep the still image visible', () async {
       final asset = LocalAssetStub.image1;
@@ -116,7 +134,8 @@ void main() {
       when(() => mockStorageRepository.getAssetEntityForAsset(asset)).thenAnswer((_) async => mockEntity);
       when(() => mockStorageRepository.isAssetAvailableLocally(asset.id)).thenAnswer((_) async => true);
       when(() => mockStorageRepository.getFileForAsset(asset.id)).thenAnswer((_) async => stillFile);
-      when(() => mockStorageRepository.getMotionFileForAsset(asset)).thenAnswer((_) async => videoFile);
+      // Keep the declared nullable type: the production timeout may return null.
+      when(() => mockStorageRepository.getMotionFileForAsset(asset)).thenAnswer((_) => Future<File?>.value(videoFile));
       when(() => mockAssetMediaRepository.getOriginalFilename(asset.id)).thenAnswer((_) async => 'live.heic');
 
       final captured = captureFields();
@@ -232,7 +251,7 @@ void main() {
       when(() => mockStorageRepository.getAssetEntityForAsset(asset)).thenAnswer((_) async => mockEntity);
       when(() => mockStorageRepository.isAssetAvailableLocally(asset.id)).thenAnswer((_) async => true);
       when(() => mockStorageRepository.getFileForAsset(asset.id)).thenAnswer((_) async => stillFile);
-      when(() => mockStorageRepository.getMotionFileForAsset(asset)).thenAnswer((_) async => videoFile);
+      when(() => mockStorageRepository.getMotionFileForAsset(asset)).thenAnswer((_) => Future<File?>.value(videoFile));
       when(() => mockAssetMediaRepository.getOriginalFilename(asset.id)).thenAnswer((_) async => 'live.heic');
       captureFields();
 

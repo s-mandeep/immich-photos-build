@@ -20,6 +20,7 @@ import 'package:immich_mobile/providers/sync_status.provider.dart';
 import 'package:immich_mobile/providers/user.provider.dart';
 import 'package:immich_mobile/routing/router.dart';
 import 'package:immich_mobile/widgets/backup/backup_info_card.dart';
+import 'package:immich_mobile/widgets/settings/backup_settings/backup_settings.dart';
 import 'package:immich_ui/immich_ui.dart';
 import 'package:logging/logging.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -41,6 +42,9 @@ class _BackupPageState extends ConsumerState<BackupPage> {
   void initState() {
     super.initState();
 
+    if (CurrentPlatform.isIOS) {
+      return;
+    } // the v5 panel owns its wake lock and index refresh
     unawaited(WakelockPlus.enable());
 
     final currentUser = ref.read(currentUserProvider);
@@ -67,11 +71,19 @@ class _BackupPageState extends ConsumerState<BackupPage> {
   @override
   void dispose() {
     super.dispose();
-    unawaited(WakelockPlus.disable());
+    if (!CurrentPlatform.isIOS) {
+      unawaited(WakelockPlus.disable());
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (CurrentPlatform.isIOS) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Backup')),
+        body: const BackupSettings(),
+      );
+    }
     final selectedAlbum = ref
         .watch(backupAlbumProvider)
         .where((album) => album.backupSelection == BackupSelection.selected)

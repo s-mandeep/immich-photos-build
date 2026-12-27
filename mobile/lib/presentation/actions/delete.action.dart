@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/enums.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
+import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/actions/action.dart';
@@ -15,6 +16,7 @@ import 'package:immich_mobile/services/cleanup.service.dart';
 import 'package:immich_mobile/services/toast.service.dart';
 import 'package:immich_mobile/utils/error_handler.dart';
 import 'package:immich_mobile/widgets/common/confirm_dialog.dart';
+import 'package:immich_mobile/widgets/settings/backup_settings/v5_panel.dart';
 
 typedef _State = ({List<String> localIds, List<String> remoteIds, bool trash, bool isLocalOnly});
 
@@ -76,6 +78,36 @@ class DeleteAction extends AssetActionBuilder {
     final clearSelection = ref.read(clearSelectionProvider(source));
 
     try {
+      if (CurrentPlatform.isIOS) {
+        // v4 cleaned up the phone first even when the server request then failed.
+        final selected = ref.read(assetsActionProvider(source));
+        final ids = selected.map((a) => a.remoteId).nonNulls.toList();
+        if (!trash || isLocalOnly || ids.length != selected.length) {
+          toastService.error('Use 1–5 owned, active, backed-up items. Permanent deletion is disabled.');
+          return;
+        }
+        final report = await ref
+            .read(v5SyncProvider)
+            .run(
+              V5Action.selectedTrash,
+              selection: ids,
+              progress: (_) {},
+              confirm: (title, body, accept) => v5Confirm(context, title, body, accept),
+            );
+        if (!context.mounted) {
+          return;
+        }
+        clearSelection();
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Trash review'),
+            content: Text(report),
+            actions: [TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('OK'))],
+          ),
+        );
+        return;
+      }
       final String? message;
       // Only trashing is reversible; a permanent delete and a device cleanup are not.
       ToastOption? undo;

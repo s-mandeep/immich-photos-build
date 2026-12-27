@@ -77,6 +77,16 @@ void main() {
     when(() => mockPermissionRepository.hasManageMediaPermission()).thenAnswer((_) async => false);
   });
 
+  test('strict phone refresh cannot checkpoint or change media on PhotoKit failure', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = TargetPlatform.android);
+    when(() => mockNativeSyncApi.getMediaChanges()).thenThrow(StateError('unavailable'));
+    await expectLater(sut.sync(strict: true), throwsStateError);
+    verifyNever(() => mockNativeSyncApi.checkpointSync());
+    verifyZeroInteractions(mockAssetMediaRepository);
+    verifyZeroInteractions(mockLocalAlbumRepository);
+  });
+
   group('LocalSyncService - syncTrashedAssets gating', () {
     test('invokes syncTrashedAssets when Android flag enabled and permission granted', () async {
       await Store.put(StoreKey.manageLocalMediaAndroid, true);

@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 import 'package:immich_mobile/domain/models/album/local_album.model.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
-import 'package:immich_mobile/domain/utils/cloud_id_resolver.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/infrastructure/repositories/local_album.repository.dart';
@@ -42,7 +41,7 @@ class LocalSyncService {
 
   bool get _isCancelled => _cancellation?.isCompleted ?? false;
 
-  Future<void> sync({bool full = false}) async {
+  Future<void> sync({bool full = false, bool strict = false}) async {
     final Stopwatch stopwatch = Stopwatch()..start();
     try {
       if (CurrentPlatform.isAndroid && Store.get(StoreKey.manageLocalMediaAndroid, false)) {
@@ -56,7 +55,7 @@ class LocalSyncService {
 
       if (full || await _nativeSyncApi.shouldFullSync()) {
         _log.fine("Full sync request from ${full ? "user" : "native"}");
-        return await fullSync();
+        return await fullSync(strict: strict);
       }
 
       final delta = await _nativeSyncApi.getMediaChanges();
@@ -97,6 +96,9 @@ class LocalSyncService {
         final cloudAlbums = deviceAlbums.where((a) => a.isCloud).toLocalAlbums();
         for (final album in cloudAlbums) {
           if (_isCancelled) {
+            if (strict) {
+              throw StateError('PhotoKit refresh cancelled');
+            }
             _log.warning("Local sync cancelled. Stopped processing cloud albums.");
             return;
           }
@@ -105,19 +107,26 @@ class LocalSyncService {
             _log.warning("Cloud album ${album.name} not found in local database. Skipping sync.");
             continue;
           }
-          await updateAlbum(dbAlbum, album);
+          await updateAlbum(dbAlbum, album, strict: strict);
         }
-
-        await _resolveCloudIds(newAssets);
+      }
+      if (strict && _isCancelled) {
+        throw StateError('Phone refresh cancelled');
       }
       await _nativeSyncApi.checkpointSync();
     } on PlatformException catch (e, s) {
+      if (strict) {
+        rethrow;
+      }
       if (e.code == _kSyncCancelledCode) {
         _log.warning("Local sync cancelled");
       } else {
         _log.severe("Error performing device sync", e, s);
       }
     } catch (e, s) {
+      if (strict) {
+        rethrow;
+      }
       _log.severe("Error performing device sync", e, s);
     } finally {
       stopwatch.stop();
@@ -125,7 +134,7 @@ class LocalSyncService {
     }
   }
 
-  Future<void> fullSync() async {
+  Future<void> fullSync({bool strict = false}) async {
     try {
       final Stopwatch stopwatch = Stopwatch()..start();
 
@@ -136,26 +145,35 @@ class LocalSyncService {
         dbAlbums,
         deviceAlbums.toLocalAlbums(),
         compare: (a, b) => a.id.compareTo(b.id),
-        both: updateAlbum,
-        onlyFirst: removeAlbum,
-        onlySecond: addAlbum,
+        both: (old, current) => updateAlbum(old, current, strict: strict),
+        onlyFirst: (album) => removeAlbum(album, strict: strict),
+        onlySecond: (album) => addAlbum(album, strict: strict),
       );
 
+      if (strict && _isCancelled) {
+        throw StateError('Phone refresh cancelled');
+      }
       await _nativeSyncApi.checkpointSync();
       stopwatch.stop();
       _log.info("Full device sync took - ${stopwatch.elapsedMilliseconds}ms");
     } on PlatformException catch (e, s) {
+      if (strict) {
+        rethrow;
+      }
       if (e.code == _kSyncCancelledCode) {
         _log.warning("Full device sync cancelled");
       } else {
         _log.severe("Error performing full device sync", e, s);
       }
     } catch (e, s) {
+      if (strict) {
+        rethrow;
+      }
       _log.severe("Error performing full device sync", e, s);
     }
   }
 
-  Future<void> addAlbum(LocalAlbum album) async {
+  Future<void> addAlbum(LocalAlbum album, {bool strict = false}) async {
     if (_isCancelled) {
       return;
     }
@@ -167,25 +185,30 @@ class LocalSyncService {
           : <LocalAsset>[];
 
       await _localAlbumRepository.upsert(album, toUpsert: assets);
-      await _resolveCloudIds(assets);
       _log.fine("Successfully added device album ${album.name}");
     } catch (e, s) {
+      if (strict) {
+        rethrow;
+      }
       _log.warning("Error while adding device album", e, s);
     }
   }
 
-  Future<void> removeAlbum(LocalAlbum a) async {
+  Future<void> removeAlbum(LocalAlbum a, {bool strict = false}) async {
     _log.fine("Removing device album ${a.name}");
     try {
       // Asset deletion is handled in the repository
       await _localAlbumRepository.deleteAlbum(a.id);
     } catch (e, s) {
+      if (strict) {
+        rethrow;
+      }
       _log.warning("Error while removing device album", e, s);
     }
   }
 
   // The deviceAlbum is ignored since we are going to refresh it anyways
-  FutureOr<bool> updateAlbum(LocalAlbum dbAlbum, LocalAlbum deviceAlbum) async {
+  FutureOr<bool> updateAlbum(LocalAlbum dbAlbum, LocalAlbum deviceAlbum, {bool strict = false}) async {
     if (_isCancelled) {
       return false;
     }
@@ -206,8 +229,11 @@ class LocalSyncService {
       }
 
       // Slower path - full sync
-      return await fullDiff(dbAlbum, deviceAlbum);
+      return await fullDiff(dbAlbum, deviceAlbum, strict: strict);
     } catch (e, s) {
+      if (strict) {
+        rethrow;
+      }
       _log.warning("Error while diff device album", e, s);
     }
     return true;
@@ -249,7 +275,6 @@ class LocalSyncService {
         toUpsert: newAssets,
       );
 
-      await _resolveCloudIds(newAssets);
       return true;
     } catch (e, s) {
       _log.warning("Error on fast syncing local album: ${dbAlbum.name}", e, s);
@@ -260,7 +285,7 @@ class LocalSyncService {
   @visibleForTesting
   // The [deviceAlbum] is expected to be refreshed before calling this method
   // with modified time and asset count
-  Future<bool> fullDiff(LocalAlbum dbAlbum, LocalAlbum deviceAlbum) async {
+  Future<bool> fullDiff(LocalAlbum dbAlbum, LocalAlbum deviceAlbum, {bool strict = false}) async {
     try {
       final assetsInDevice = deviceAlbum.assetCount > 0
           ? await _nativeSyncApi.getAssetsForAlbum(deviceAlbum.id).then((a) => a.toLocalAssets())
@@ -281,7 +306,6 @@ class LocalSyncService {
       if (dbAlbum.assetCount == 0) {
         _log.fine("Device album ${deviceAlbum.name} is empty. Adding assets to DB.");
         await _localAlbumRepository.upsert(updatedDeviceAlbum, toUpsert: assetsInDevice);
-        await _resolveCloudIds(assetsInDevice);
         return true;
       }
 
@@ -319,18 +343,17 @@ class LocalSyncService {
       }
 
       await _localAlbumRepository.upsert(updatedDeviceAlbum, toUpsert: assetsToUpsert, toDelete: assetsToDelete);
-      await _resolveCloudIds(assetsToUpsert);
-
       return true;
     } catch (e, s) {
+      if (strict) {
+        rethrow;
+      }
       _log.warning("Error on full syncing local album: ${dbAlbum.name}", e, s);
     }
     return true;
   }
 
-  Future<void> _resolveCloudIds(Iterable<LocalAsset> assets) =>
-      resolveCloudIds(_nativeSyncApi, _localAlbumRepository, assets.map((a) => a.id), cancellation: _cancellation);
-
+  // v5 uses local PhotoKit identifiers, never a cloud identifier lookup.
   bool _assetsEqual(LocalAsset a, LocalAsset b) {
     if (CurrentPlatform.isAndroid) {
       return a.updatedAt.isAtSameMomentAs(b.updatedAt) &&
@@ -343,6 +366,7 @@ class LocalSyncService {
     final firstAdjustment = a.adjustmentTime?.millisecondsSinceEpoch ?? 0;
     final secondAdjustment = b.adjustmentTime?.millisecondsSinceEpoch ?? 0;
     return firstAdjustment == secondAdjustment &&
+        a.isFavorite == b.isFavorite &&
         a.createdAt.isAtSameMomentAs(b.createdAt) &&
         a.width == b.width &&
         a.height == b.height &&

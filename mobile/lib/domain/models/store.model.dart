@@ -28,6 +28,9 @@ enum StoreKey<T> {
   mirrorFavorites<bool>._(9004),
   // JSON retry book for uploads that failed (lib/utils/upload_retry_policy.dart)
   uploadRetryBook<String>._(9005),
+  // Issued only after a generated test card is verified in server trash and removed from this phone.
+  v5Proof<String>._(9006),
+  v5LastReport<String>._(9007),
 
   // Legacy keys that have been migrated to the new metadata store
   legacyBackupRequireCharging<bool>._(7),

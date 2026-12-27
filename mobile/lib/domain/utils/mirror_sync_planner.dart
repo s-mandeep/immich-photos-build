@@ -51,7 +51,7 @@ class LinkedAsset {
 }
 
 class MirrorPlan {
-  /// Phone assets whose server copy is trashed or gone: ask, then delete from the phone.
+  /// Previously active, now trashed pairs eligible for live verification and review.
   final List<String> deleteOnPhone = [];
 
   /// Always empty since 11 Nov (Mandeep's rule: deleting in the native Photos app only frees phone storage;
@@ -106,10 +106,25 @@ MirrorPlan planMirror({
   MirrorOptions options = const MirrorOptions(),
 }) {
   final plan = MirrorPlan();
-  final linkedByLocal = <String, LinkedAsset>{};
+  final counts = <String, int>{};
+  final localCounts = <String, int>{};
+  final remoteCounts = <String, int>{};
   for (final asset in linked) {
-    linkedByLocal.putIfAbsent(asset.localId, () => asset);
+    counts[asset.checksum] = (counts[asset.checksum] ?? 0) + 1;
+    localCounts[asset.localId] = (localCounts[asset.localId] ?? 0) + 1;
+    remoteCounts[asset.remoteId] = (remoteCounts[asset.remoteId] ?? 0) + 1;
   }
+  final linkedByLocal = {
+    for (final asset in linked)
+      if (asset.checksum.isNotEmpty &&
+          counts[asset.checksum] == 1 &&
+          localCounts[asset.localId] == 1 &&
+          remoteCounts[asset.remoteId] == 1 &&
+          localIdsInDb.contains(asset.localId) &&
+          localChecksums[asset.localId] == asset.checksum &&
+          remoteIdsInDb.contains(asset.remoteId))
+        asset.localId: asset,
+  };
 
   // 1. Pairs we knew about last time that are no longer linked.
   for (final pair in previous.values) {
@@ -125,11 +140,11 @@ MirrorPlan planMirror({
     }
 
     if (localPresent && !remotePresent) {
-      // Gone from the server (permanently deleted). Only act if the phone asset is unchanged.
+      // A partial/reset index looks exactly like a permanent deletion. Never
+      // delete on absence, and keep a tombstone against accidental re-upload.
       final checksum = localChecksums[pair.localId];
-      if (checksum == pair.checksum && options.serverDeletes && !declined.contains(pair.localId)) {
-        plan.deleteOnPhone.add(pair.localId);
-        plan.nextState[pair.localId] = pair; // keep until the phone copy is really gone
+      if (checksum == pair.checksum) {
+        plan.nextState[pair.localId] = pair;
       }
       continue;
     }
@@ -138,26 +153,27 @@ MirrorPlan planMirror({
 
   // 2. Current links.
   for (final asset in linkedByLocal.values) {
+    final prior = previous[asset.localId];
+    final old = prior != null && prior.remoteId == asset.remoteId && prior.checksum == asset.checksum ? prior : null;
     if (asset.remoteTrashed) {
+      if (old == null) {
+        continue;
+      } // a first sighting in trash never establishes an active pair
       if (options.serverDeletes && !declined.contains(asset.localId)) {
         plan.deleteOnPhone.add(asset.localId);
       }
-      // Keep the pair so a restore on the server is a no-op and a later purge is still recognised.
-      final old = previous[asset.localId];
-      plan.nextState[asset.localId] = MirrorPair(
-        localId: asset.localId,
-        remoteId: asset.remoteId,
-        checksum: asset.checksum,
-        favorite: old?.favorite ?? asset.localFavorite,
-      );
+      plan.nextState[asset.localId] = old;
       continue;
     }
 
-    final old = previous[asset.localId];
     bool agreed;
     if (!options.favorites) {
+      // Do not pretend a disagreement has been resolved while the feature is off.
+      if (old == null && asset.localFavorite != asset.remoteFavorite) {
+        continue;
+      }
       agreed = old?.favorite ?? asset.localFavorite;
-    } else if (old == null || old.remoteId != asset.remoteId) {
+    } else if (old == null) {
       // First time we see this pair: a favourite on either side wins.
       agreed = asset.localFavorite || asset.remoteFavorite;
       _push(plan, asset, agreed);

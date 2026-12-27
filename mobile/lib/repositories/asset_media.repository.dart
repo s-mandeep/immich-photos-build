@@ -8,6 +8,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/constants/enums.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
+import 'package:immich_mobile/domain/utils/v5_guard.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/infrastructure/repositories/storage.repository.dart';
@@ -47,7 +48,11 @@ class AssetMediaRepository {
     return false;
   }
 
-  Future<List<String>> deleteAll(List<String> ids, {bool trash = true}) async {
+  Future<List<String>> deleteAll(List<String> ids, {bool trash = true, bool reviewed = false}) async {
+    // Stock cleanup/locking must never remove phone copies around the v5 review.
+    if (CurrentPlatform.isIOS && (!reviewed || !trash || ids.isEmpty || ids.length > v5DeleteLimit)) {
+      return [];
+    }
     if (trash && CurrentPlatform.isAndroid && await _androidSupportsTrash()) {
       return PhotoManager.editor.android.moveToTrash(
         ids.map((e) => AssetEntity(id: e, width: 1, height: 1, typeInt: 0)).toList(),

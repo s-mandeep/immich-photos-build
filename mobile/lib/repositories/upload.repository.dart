@@ -89,6 +89,7 @@ class UploadRepository {
     void Function(int bytes, int totalBytes)? onProgress,
     required String logContext,
     Client? httpClient,
+    bool retryTransport = true,
   }) async {
     final String savedEndpoint = Store.get(StoreKey.serverEndpoint);
 
@@ -112,6 +113,9 @@ class UploadRepository {
       } on RequestAbortedException {
         rethrow;
       } on ClientException catch (error) {
+        if (!retryTransport || (cancelToken?.isCompleted ?? false)) {
+          rethrow;
+        }
         logger.warning("Upload $logContext failed before a response, resending once: $error");
         response = await client.send(buildRequest());
       }

@@ -2,6 +2,8 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/asset_edit.model.dart' hide AssetEditAction;
 import 'package:immich_mobile/domain/models/stack.model.dart';
+import 'package:immich_mobile/domain/utils/v5_guard.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/providers/api.provider.dart';
 import 'package:immich_mobile/repositories/api.repository.dart';
 import 'package:immich_mobile/utils/option.dart';
@@ -25,6 +27,10 @@ class AssetApiRepository extends ApiRepository {
   AssetApiRepository(this._api, this._stacksApi, this._trashApi);
 
   Future<void> delete(List<String> ids, bool force) async {
+    if (CurrentPlatform.isIOS &&
+        (force || ids.isEmpty || ids.length > v5DeleteLimit || ids.toSet().length != ids.length)) {
+      throw StateError('On iOS only a small, reversible Trash request is allowed');
+    }
     return _api.deleteAssets(AssetBulkDeleteDto(ids: ids, force: Optional.present(force)));
   }
 
@@ -33,6 +39,9 @@ class AssetApiRepository extends ApiRepository {
   }
 
   Future<int> emptyTrash() async {
+    if (CurrentPlatform.isIOS) {
+      throw StateError('Empty Trash is disabled on iOS');
+    }
     final response = await _trashApi.emptyTrash();
     return response?.count ?? 0;
   }

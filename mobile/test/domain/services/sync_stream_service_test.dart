@@ -179,6 +179,15 @@ void main() {
     await handleEventsCallback(events, mockAbortCallbackWrapper.call, mockResetCallbackWrapper.call);
   }
 
+  test('an iOS worker with no current account does not start sync or send migration acknowledgements', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = TargetPlatform.android);
+    expect(await sut.sync(), false);
+    verifyZeroInteractions(mockServerApi);
+    verifyZeroInteractions(mockSyncApiRepo);
+    verifyZeroInteractions(mockAssetMediaRepo);
+  });
+
   group("SyncStreamService - _handleEvents", () {
     test("processes events and acks successfully when handlers succeed", () async {
       final events = [

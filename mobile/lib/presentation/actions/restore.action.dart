@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/enums.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/actions/action.dart';
 import 'package:immich_mobile/providers/infrastructure/asset.provider.dart';
@@ -38,7 +39,12 @@ class RestoreAction extends AssetActionBuilder {
 
     try {
       await assetService.restoreTrash(assetIds);
-      toastService.success(message, toast: .new(onUndo: () => assetService.trash(assetIds)));
+      // Undoing a restore would bypass the iOS review and the server Trash check.
+      if (CurrentPlatform.isIOS) {
+        toastService.success(message);
+      } else {
+        toastService.success(message, toast: .new(onUndo: () => assetService.trash(assetIds)));
+      }
       clearSelection();
     } catch (error, stack) {
       handleError(error, stack: stack, description: "Failed to restore assets");

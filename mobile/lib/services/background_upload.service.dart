@@ -191,6 +191,9 @@ class BackgroundUploadService {
 
   /// Enqueue tasks to the background upload queue
   Future<List<bool>> enqueueTasks(List<UploadTask> tasks) {
+    if (CurrentPlatform.isIOS) {
+      return Future.value(List.filled(tasks.length, false));
+    }
     return _uploadRepository.enqueueBackgroundAll(tasks);
   }
 
@@ -206,6 +209,9 @@ class BackgroundUploadService {
   /// queued), skips assets already queued or just uploaded, and is enqueued in chunks so a cut-off run
   /// still hands its work to iOS. Returns the number of tasks enqueued.
   Future<int> uploadBackupCandidates(String userId, {Set<String> skipIds = const {}}) async {
+    if (CurrentPlatform.isIOS) {
+      return 0;
+    }
     shouldAbortQueuingTasks = false;
 
     final queued = await _queuedState();
@@ -348,6 +354,11 @@ class BackgroundUploadService {
   }
 
   Future<void> _handleTaskStatusUpdate(TaskStatusUpdate update) async {
+    // A v4 completion must not enqueue another half of a Live Photo or stack
+    // an old asset using the current account after a logout/reinstall.
+    if (CurrentPlatform.isIOS && (update.task.group == kBackupGroup || update.task.group == kBackupLivePhotoGroup)) {
+      return;
+    }
     if (update.status.isFinalState && update.task.group == kBackupGroup) {
       _scheduleChainedBatch();
     }
