@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immich_mobile/domain/utils/v5_guard.dart';
 
+import '../fixtures/v5_review.dart';
+
 /// Isolated disposable stores. No PhotoKit, credentials, network, or actual library.
 class Fixture {
   static const owner = 'test-owner';
@@ -11,6 +13,12 @@ class Fixture {
   static final hash = base64Encode(List<int>.generate(20, (i) => i));
   static final other = base64Encode(List<int>.filled(20, 55));
   static final V5Pair pair = (local: 'test-local', remote: 'test-remote', checksum: hash);
+  V5Proof? saved;
+  V5Proof? verified;
+  List<String>? reply;
+  int reads = 0;
+  void Function()? onReceipt;
+  Map<String, bool>? Function(int)? probe;
   bool current = true;
   bool full = true;
   bool trashed = true;
@@ -37,44 +45,195 @@ class Fixture {
     name: name,
     checksum: hash,
   ).uploaded((owner: owner, id: pair.remote, checksum: hash, trashed: false, eligible: true));
-  Future<V5Removal> run([List<V5Pair>? batch]) => checkedPhoneRemoval(
-    owner: owner,
-    pairs: batch ?? [pair],
-    current: () => current,
-    fullAccess: () async => full,
-    readServer: (id) async => remote(id),
-    readPhone: (id) async =>
-        local.contains(id) ? (id: id, checksum: phoneHash, modifiedMs: modified, deletable: editable) : null,
-    confirm: () async {
-      prompts++;
-      changeWhilePrompting?.call();
-      return consent;
-    },
-    remove: (ids) async {
-      calls++;
-      expect(ids, [pair.local]);
-      if (!allowIOS) {
-        return [];
-      }
-      if (!fakeReceipt) {
-        local.removeAll(ids);
-      }
-      return ids;
-    },
-    existing: (ids) async => local.intersection(ids.toSet()),
-  );
+  Future<V5Removal> run([List<V5Pair>? batch]) async {
+    final result = await checkedPhoneRemoval(
+      proof: saved ?? uploaded,
+      refreshAuthority: () async {},
+      pairs: batch ?? [pair],
+      current: () => current,
+      fullAccess: () async => full,
+      readServer: (id) async => remote(id),
+      readPhone: (id) async =>
+          local.contains(id) ? (id: id, checksum: phoneHash, modifiedMs: modified, deletable: editable) : null,
+      confirm: () async {
+        prompts++;
+        changeWhilePrompting?.call();
+        return consent;
+      },
+      remove: (ids, versions) async {
+        expect(versions, {pair.local: modified});
+        calls++;
+        expect(ids, [pair.local]);
+        if (!allowIOS) {
+          return [];
+        }
+        if (!fakeReceipt) {
+          local.removeAll(ids);
+        }
+        onReceipt?.call();
+        return reply ?? ids;
+      },
+      savePending: (p) async => saved = V5Proof.read(p.encode(), owner, endpoint),
+      presence: (ids) async {
+        reads++;
+        return probe == null ? {for (final id in ids) id: local.contains(id)} : probe!(reads);
+      },
+      wait: (_) async {},
+    );
+    verified = result.verified;
+    if (verified != null) {
+      saved = null;
+    }
+    return result.status;
+  }
 }
 
 void main() {
+  test('one stale read and a flicker each require two fresh negatives, not a second removal', () async {
+    for (final stale in [1, 2]) {
+      final f = Fixture()..probe = (read) => {Fixture.pair.local: read == stale};
+      expect(await f.run(), V5Removal.removed);
+      expect(f.reads, stale + 2);
+      expect(f.calls, 1);
+      expect(f.prompts, 1);
+      expect(f.verified?.passed, true);
+    }
+  });
+
+  test('still visible is bounded, persists a non-pass, and restart only verifies', () async {
+    final f = Fixture()..fakeReceipt = true;
+    expect(await f.run(), V5Removal.held);
+    expect(f.reads, 6);
+    expect(f.saved?.passed, false);
+    expect(f.saved?.pending?.acknowledged, [Fixture.pair.local]);
+    final again = Fixture()..saved = V5Proof.read(f.saved!.encode(), Fixture.owner, Fixture.endpoint);
+    expect(await again.run(), V5Removal.held);
+    again.local.remove(Fixture.pair.local);
+    expect(await again.run(), V5Removal.removed);
+    expect(again.calls, 0);
+    expect(again.prompts, 0);
+    expect(again.verified?.pending, isNull);
+  });
+
+  test('loss of access, cancellation and changed server after acknowledgement cannot promote', () async {
+    for (final change in <void Function(Fixture)>[
+      (f) => f.full = false,
+      (f) => f.current = false,
+      (f) => f.trashed = false,
+      (f) => f.eligible = false,
+      (f) => f.missing = true,
+      (f) => f.serverHash = Fixture.other,
+      (f) => f.ownerId = 'other',
+    ]) {
+      final f = Fixture();
+      f.onReceipt = () => change(f);
+      expect(await f.run(), V5Removal.held);
+      expect(f.saved?.passed, false);
+      expect(f.verified, isNull);
+      expect(await f.run(), V5Removal.held);
+      expect(f.calls, 1);
+      expect(f.prompts, 1);
+    }
+  });
+
+  test('post-read permission loss and empty, null, unknown or mixed presence maps never mean absence', () async {
+    for (final value in <Map<String, bool>?>[
+      null,
+      {},
+      {'other': false},
+      {Fixture.pair.local: false, 'other': false},
+    ]) {
+      final f = Fixture()..probe = (_) => value;
+      expect(await f.run(), V5Removal.held);
+      expect(f.reads, 1);
+      expect(f.saved?.pending, isNotNull);
+    }
+    final f = Fixture();
+    f.probe = (read) {
+      f.full = read < 2;
+      return {Fixture.pair.local: false};
+    };
+    expect(await f.run(), V5Removal.held);
+    f.full = true;
+    f.probe = null;
+    expect(await f.run(), V5Removal.removed);
+    expect(f.calls, 1);
+  });
+
+  test('a partial, duplicate, wrong, missing or null acknowledgement is not saved for a batch', () async {
+    final card = await reviewedFixture(Fixture().uploaded);
+    final pairs = [Fixture.pair, (local: 'second', remote: 'second-remote', checksum: Fixture.other)];
+    for (final ack in <List<String>?>[
+      null,
+      [],
+      ['second'],
+      ['second', 'second'],
+      ['other', 'second'],
+      [Fixture.pair.local, 'second'],
+    ]) {
+      var removes = 0;
+      V5Proof? pending;
+      final result = await checkedPhoneRemoval(
+        proof: card,
+        pairs: pairs,
+        current: () => true,
+        fullAccess: () async => true,
+        refreshAuthority: () async {},
+        confirm: () async => true,
+        readPhone: (id) async =>
+            (id: id, checksum: pairs.singleWhere((p) => p.local == id).checksum, modifiedMs: 1, deletable: true),
+        readServer: (id) async => (
+          id: id,
+          checksum: pairs.singleWhere((p) => p.remote == id).checksum,
+          owner: Fixture.owner,
+          trashed: true,
+          eligible: true,
+        ),
+        remove: (ids, versions) async {
+          removes++;
+          return ack;
+        },
+        savePending: (p) async => pending = p,
+        presence: (ids) async => {ids.first: false}, // incomplete even if the acknowledgement was exact
+        wait: (_) async {},
+      );
+      expect(removes, 1);
+      expect(result.verified, isNull);
+      expect(pending != null, ack?.firstOrNull == Fixture.pair.local);
+    }
+  });
+
+  test('pending data is scoped to the original proof and the exact acknowledged pair', () async {
+    final saved = (await reviewedFixture(Fixture().uploaded, pending: true)).encode();
+    V5Proof? read(String text) => V5Proof.read(text, Fixture.owner, Fixture.endpoint);
+    expect(read(saved)?.passed, false);
+    expect(V5Proof.read(saved, 'someone else', Fixture.endpoint), isNull);
+    expect(V5Proof.read(saved, Fixture.owner, 'another server'), isNull);
+    for (final change in <void Function(Map)>[
+      (x) => x.remove('receipt'),
+      (x) => x['removed'] = true,
+      (x) => x['v'] = 5,
+      (x) => x['remote'] = 'different',
+      (x) => x['receipt']['pairs'][0][0] = 'different',
+      (x) => x['receipt']['pairs'][0][1] = 'different',
+      (x) => x['receipt']['pairs'][0][2] = Fixture.other,
+      (x) => x['receipt']['acknowledged'] = [],
+      (x) => x['receipt']['modified'] = {},
+    ]) {
+      final data = jsonDecode(saved) as Map;
+      change(data);
+      expect(read(jsonEncode(data)), isNull);
+    }
+  });
+
   test('a disposable server trash removes exactly the acknowledged test card, not the control', () async {
     final f = Fixture();
-    final p = f.uploaded;
     final outcome = await f.run();
     expect(outcome, V5Removal.removed);
     expect(f.local, {'untouched-control'});
     expect(f.calls, 1);
     expect(f.prompts, 1);
-    expect(p.finish(outcome, f.remote(Fixture.pair.remote)).passed, isTrue);
+    expect(f.verified?.passed, isTrue);
     expect(await f.run(), V5Removal.held);
     expect(f.calls, 1);
   });
@@ -121,8 +280,8 @@ void main() {
       Fixture()..allowIOS = false,
       Fixture()..fakeReceipt = true,
     ]) {
-      final status = await f.run();
-      expect(f.uploaded.finish(status, f.remote(Fixture.pair.remote)).passed, isFalse);
+      expect(await f.run(), isNot(V5Removal.removed));
+      expect(f.verified, isNull);
       expect(f.local, contains(Fixture.pair.local));
     }
   });
@@ -138,11 +297,8 @@ void main() {
   });
   test('proof is scoped to user & endpoint, requires readback of exact trashed id, corruption fails closed', () async {
     final f = Fixture();
-    final p = f.uploaded;
-    final outcome = await f.run();
-    expect(p.finish(outcome, f.remote('other')).passed, isFalse);
-    expect(p.finish(outcome, null).passed, isFalse);
-    final text = p.finish(outcome, f.remote(Fixture.pair.remote)).encode();
+    expect(await f.run(), V5Removal.removed);
+    final text = f.verified!.encode();
     expect(V5Proof.read(text, Fixture.owner, Fixture.endpoint)?.passed, true);
     expect(V5Proof.read(text, 'other', Fixture.endpoint), isNull);
     expect(V5Proof.read(text, Fixture.owner, 'other'), isNull);

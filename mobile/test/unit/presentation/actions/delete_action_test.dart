@@ -5,6 +5,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/services/store.service.dart';
+import 'package:immich_mobile/domain/services/v5_sync.service.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/actions/action.widget.dart';
 import 'package:immich_mobile/presentation/actions/delete.action.dart';
@@ -17,6 +18,24 @@ import '../../../service.mocks.dart';
 import '../../factories/local_asset_factory.dart';
 import '../../factories/remote_asset_factory.dart';
 import '../presentation_context.dart';
+
+class _SelectedReview extends Fake implements V5SyncService {
+  final calls = <List<V5Selected>>[];
+  @override
+  Future<String> run(
+    V5Action action, {
+    required V5Confirm confirm,
+    required void Function(String) progress,
+    List<V5Selected> selection = const [],
+    V5Pick? pick,
+    bool organizeAlbums = true,
+  }) async {
+    expect(action, V5Action.selectedTrash);
+    calls.add(selection);
+    final consent = await confirm('Move to server Trash?', 'Only this item', 'Trash on server');
+    return consent == true ? 'Reviewed' : 'No deletion requested.';
+  }
+}
 
 void main() {
   late PresentationContext context;
@@ -74,6 +93,36 @@ void main() {
   }
 
   group('DeleteAction', () {
+    testWidgets('iOS timeline passes only the selected exact pair to the reviewed path and honors Cancel', (
+      tester,
+    ) async {
+      final service = _SelectedReview();
+      final asset = owned(localId: 'chosen-local');
+      await tester.pumpTestWidget(
+        context,
+        const ActionIconButton(action: DeleteAction(source: .timeline)),
+        overrides: [
+          ...context.selected({asset}),
+          v5SyncProvider.overrideWithValue(service),
+        ],
+      );
+      await tester.tap(find.byType(ImmichIconButton));
+      // The action spinner runs until both modal dialogs close.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(service.calls.single, [(remote: asset.id, local: asset.localId, checksum: asset.checksum)]);
+      expect(find.text('Trash on server'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('No deletion requested.'), findsOneWidget);
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      verifyNever(() => assetService.trash(any()));
+      verifyNever(() => assetService.delete(any()));
+      verifyNever(() => cleanupService.deleteLocalAssets(any()));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     group('trash', () {
       testWidgets('trashes a remote-only owned asset', (tester) async {
         final asset = owned();

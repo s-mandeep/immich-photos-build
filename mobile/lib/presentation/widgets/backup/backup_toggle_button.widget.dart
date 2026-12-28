@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/providers/backup/backup.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
@@ -61,6 +62,14 @@ class BackupToggleButtonState extends ConsumerState<BackupToggleButton> with Sin
 
   @override
   Widget build(BuildContext context) {
+    // Completing a new iOS proof clears any stale pre-test On preference.
+    if (CurrentPlatform.isIOS) {
+      ref.listen(appConfigProvider.select((config) => config.backup.enabled), (_, enabled) {
+        if (mounted && _isEnabled != enabled) {
+          setState(() => _isEnabled = enabled);
+        }
+      });
+    }
     final uploadTasks = ref.watch(backupProvider.select((state) => state.uploadItems));
 
     final isSyncing = ref.watch(backupProvider.select((state) => state.isSyncing));

@@ -28,6 +28,7 @@ import 'package:immich_mobile/services/foreground_upload.service.dart';
 import 'package:mocktail/mocktail.dart';
 
 import '../../fixtures/user.stub.dart';
+import '../../fixtures/v5_review.dart';
 import '../../service.mocks.dart';
 
 class MockDataController extends Mock implements DataController {}
@@ -68,17 +69,15 @@ void main() {
     final user = UserStub.admin;
     const endpoint = 'fixture';
     final checksum = base64Encode(List.filled(20, 1));
-    final proof =
-        V5Proof.fixture(
-          owner: user.id,
-          endpoint: endpoint,
-          local: 'card',
-          name: 'IMMICH-V5-TEST-00000000-0000-4000-8000-000000000005.png',
-          checksum: checksum,
-        ).uploaded((owner: user.id, id: 'remote', checksum: checksum, trashed: false, eligible: true)).finish(
-          V5Removal.removed,
-          (owner: user.id, id: 'remote', checksum: checksum, trashed: true, eligible: true),
-        );
+    final proof = await reviewedFixture(
+      V5Proof.fixture(
+        owner: user.id,
+        endpoint: endpoint,
+        local: 'card',
+        name: 'IMMICH-V5-TEST-00000000-0000-4000-8000-000000000005.png',
+        checksum: checksum,
+      ).uploaded((owner: user.id, id: 'remote', checksum: checksum, trashed: false, eligible: true)),
+    );
     await store.put(StoreKey.currentUser, user);
     await store.put(StoreKey.serverEndpoint, endpoint);
     await store.put(StoreKey.v5Proof, proof.encode());

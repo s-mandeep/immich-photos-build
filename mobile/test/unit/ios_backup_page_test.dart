@@ -29,6 +29,7 @@ import 'package:immich_mobile/widgets/settings/backup_settings/backup_settings.d
 import 'package:immich_mobile/widgets/settings/backup_settings/v5_panel.dart';
 import 'package:mocktail/mocktail.dart';
 
+import '../fixtures/v5_review.dart';
 import 'presentation/presentation_context.dart';
 
 class _Foreground extends Mock implements ForegroundUploadService {}
@@ -50,6 +51,7 @@ void main() {
   late _Worker worker;
   late List<Override> overrides;
   late String passed;
+  late V5Proof uploaded;
 
   setUpAll(() {
     registerFallbackValue(Completer<void>());
@@ -63,20 +65,14 @@ void main() {
     await Store.delete(StoreKey.v5Proof);
     final checksum = base64Encode(List.filled(20, 7));
     final remote = (owner: user.id, id: 'card', checksum: checksum, trashed: false, eligible: true);
-    passed =
-        V5Proof.fixture(
-          owner: user.id,
-          endpoint: PresentationContext.serverEndpoint,
-          local: 'local-card',
-          name: 'IMMICH-V5-TEST-00000000-0000-4000-8000-000000000005.png',
-          checksum: checksum,
-        ).uploaded(remote).finish(V5Removal.removed, (
-          owner: user.id,
-          id: 'card',
-          checksum: checksum,
-          trashed: true,
-          eligible: true,
-        )).encode();
+    uploaded = V5Proof.fixture(
+      owner: user.id,
+      endpoint: PresentationContext.serverEndpoint,
+      local: 'local-card',
+      name: 'IMMICH-V5-TEST-00000000-0000-4000-8000-000000000005.png',
+      checksum: checksum,
+    ).uploaded(remote);
+    passed = (await reviewedFixture(uploaded)).encode();
     foreground = _Foreground();
     background = _Background();
     albums = _Albums();
@@ -124,6 +120,60 @@ void main() {
   }
 
   final ios = TargetPlatformVariant.only(TargetPlatform.iOS);
+  testWidgets('legacy unpassed card offers recovery, never a shortcut to passed', (tester) async {
+    await tester.runAsync(() => Store.put(StoreKey.v5Proof, uploaded.encode()));
+    await show(tester, const BackupPage());
+    expect(find.text(uploaded.name), findsOneWidget);
+    expect(find.textContaining('No saved iOS removal receipt'), findsOneWidget);
+    expect(find.textContaining('recover only this labelled card'), findsOneWidget);
+    expect(find.text('Check deletion'), findsOneWidget);
+    expect(find.text('Forget incomplete test'), findsOneWidget);
+    expect(find.text('Verify removal only'), findsNothing);
+    expect(tester.widget<Switch>(find.byType(Switch)).onChanged, isNull);
+    verifyZeroInteractions(worker);
+  }, variant: ios);
+
+  testWidgets('pending card only offers non-destructive verification, with counters and switch locked', (tester) async {
+    await tester.runAsync(
+      () async => Store.put(StoreKey.v5Proof, (await reviewedFixture(uploaded, pending: true)).encode()),
+    );
+    await show(tester, const BackupPage());
+    expect(find.text('Verify removal only'), findsOneWidget);
+    expect(find.textContaining('This will not delete again'), findsOneWidget);
+    expect(find.text('37'), findsOneWidget);
+    for (final text in [
+      'Check deletion',
+      'Trash test on server',
+      'Verify two photos',
+      'Review server Trash',
+      'Sync latest',
+    ]) {
+      expect(find.text(text), findsNothing);
+    }
+    expect(tester.widget<Switch>(find.byType(Switch)).onChanged, isNull);
+    verifyZeroInteractions(worker);
+  }, variant: ios);
+
+  testWidgets('mixed discoveries require one deliberate choice and Cancel selects none', (tester) async {
+    await show(tester, const BackupPage());
+    final context = tester.element(find.byType(V5Panel));
+    final dismissed = v5PickReview(context, ['one.jpg', 'other.jpg']);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(await dismissed, isNull);
+    final selection = v5PickReview(context, ['one.jpg', 'other.jpg']);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('other.jpg'));
+    await tester.pumpAndSettle();
+    expect(await selection, 1);
+    final keep = v5Confirm(context, 'Remove one?', 'other.jpg', 'Remove from iPhone');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Keep on iPhone'));
+    await tester.pumpAndSettle();
+    expect(await keep, false);
+  }, variant: ios);
+
   testWidgets('iOS Backup keeps selection, all three counts, details and locked switch before proof', (tester) async {
     await show(tester, const BackupPage());
     for (final label in [
@@ -166,6 +216,9 @@ void main() {
     await tester.runAsync(() => Store.put(StoreKey.v5Proof, passed));
     await show(tester, const BackupPage());
     expect(find.text('Deletion test passed'), findsOneWidget);
+    for (final text in ['Verify two photos', 'Review server Trash', 'Sync latest', 'Albums & favourites only']) {
+      expect(find.text(text), findsOneWidget);
+    }
     expect(tester.widget<Switch>(find.byType(Switch)).onChanged, isNotNull);
     expect(IosBackup.enabled(), isFalse);
     await tester.tap(find.byType(Switch));

@@ -29,6 +29,18 @@ Future<bool?> v5Confirm(BuildContext context, String title, String body, String 
   );
 }
 
+Future<int?> v5PickReview(BuildContext context, List<String> labels) => showDialog<int>(
+  context: context,
+  builder: (ctx) => SimpleDialog(
+    title: const Text('Choose one photo to review'),
+    children: [
+      for (final entry in labels.asMap().entries)
+        SimpleDialogOption(onPressed: () => Navigator.of(ctx).pop(entry.key), child: Text(entry.value)),
+      SimpleDialogOption(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+    ],
+  ),
+);
+
 class V5Panel extends ConsumerStatefulWidget {
   const V5Panel({super.key});
   @override
@@ -74,6 +86,7 @@ class _V5PanelState extends ConsumerState<V5Panel> with AutomaticKeepAliveClient
       final message = await service.run(
         action,
         progress: showStatus,
+        pick: (labels) => mounted ? v5PickReview(context, labels) : Future.value(),
         confirm: (title, body, accept) => mounted ? v5Confirm(context, title, body, accept) : Future.value(),
       );
       showStatus(message);
@@ -94,16 +107,17 @@ class _V5PanelState extends ConsumerState<V5Panel> with AutomaticKeepAliveClient
   }
 
   Future<void> resetFixture() async {
-    if (busy || V5SyncService.proof?.passed == true) {
+    final saved = V5SyncService.proof;
+    if (busy || saved == null || saved.passed) {
       return;
     }
     final yes = await v5Confirm(
       context,
       'Forget incomplete test?',
-      'This only forgets the test reference. It does not delete any picture or unlock sync. Use this if you already removed the card yourself.',
+      'This discards the test reference and any pending receipt. It does not delete a picture or unlock sync. A new test card will be needed.',
       'Forget test',
     );
-    if (yes != true || busy || V5SyncService.proof?.passed == true) {
+    if (yes != true || busy || V5SyncService.proof?.encode() != saved.encode()) {
       return;
     }
     await Store.delete(StoreKey.v5Proof);
@@ -123,6 +137,7 @@ class _V5PanelState extends ConsumerState<V5Panel> with AutomaticKeepAliveClient
     ref.watch(iosProofChangesProvider);
     final proof = V5SyncService.proof;
     final passed = proof?.passed == true;
+    final pending = proof?.pending;
     final albums = ref.watch(backupAlbumProvider);
     final selected = albums.where((a) => !a.isIosSharedAlbum && a.backupSelection == BackupSelection.selected);
     final excluded = albums.where((a) => a.backupSelection == BackupSelection.excluded).length;
@@ -142,7 +157,23 @@ class _V5PanelState extends ConsumerState<V5Panel> with AutomaticKeepAliveClient
           const Text(
             'Keep this screen open for these manual actions. Automatic and background uploads use the separate Enable Backup switch.',
           ),
-          if (!passed) ...[
+          if (pending != null) ...[
+            const SizedBox(height: 12),
+            if (!passed) SelectableText(proof!.name),
+            Text(
+              'iOS receipt saved for ${pending.pairs.length}. Verification pending. Keep this screen open with full Photos access. This will not delete again.',
+            ),
+            button('Verify removal only', V5Action.verifyOnly),
+            if (passed)
+              TextButton(
+                onPressed: busy ? null : () => run(V5Action.closeReview),
+                child: const Text('Close without verification'),
+              ),
+            if (!passed) ...[
+              const Text('Sync stays locked until verification passes. Do not empty either trash.'),
+              TextButton(onPressed: busy ? null : resetFixture, child: const Text('Forget incomplete test')),
+            ],
+          ] else if (!passed) ...[
             const SizedBox(height: 12),
             if (proof?.remote == null) ...[
               const Text('The app will create and verify one labelled picture, not choose one from your library.'),
@@ -150,7 +181,10 @@ class _V5PanelState extends ConsumerState<V5Panel> with AutomaticKeepAliveClient
             ] else ...[
               SelectableText(proof!.name),
               const Text(
-                'To test phone-only deletion, delete just the card in Photos, tap Check deletion, then recover it from Recently Deleted. Next, trash only that card on the server or use the test button. Tap Check deletion again and review the iOS prompt. Never empty either trash.',
+                'Optional phone-only check before server Trash: remove just the labelled card in Photos, tap Check deletion, then recover it in Photos.',
+              ),
+              const Text(
+                'No saved iOS removal receipt. If build 7 already moved this card to Recently Deleted, recover only this labelled card in Apple Photos. Leave the server card in Trash and tap Check deletion. Otherwise trash just the card on the server first. Review only that card in the app and iOS. Never empty either trash.',
               ),
               Wrap(
                 spacing: 8,
@@ -172,6 +206,11 @@ class _V5PanelState extends ConsumerState<V5Panel> with AutomaticKeepAliveClient
               subtitle: Text('${selected.length} selected · $excluded excluded · exclusions win'),
               trailing: TextButton(onPressed: busy ? null : selectAlbums, child: const Text('Choose')),
             ),
+            const Text(
+              'For a small trial, leave Enable Backup off. Select just one regular album with two different recent still photos (not Live or edited). This checks or uploads only those two, without album or favourite sync.',
+            ),
+            button('Verify two photos', V5Action.trial, enabled: selected.length == 1),
+            const SizedBox(height: 8),
             const Text(
               'Sync latest uses your selected albums and date (last 14 days if unset). On unmetered Wi-Fi, each tap checks at most 20 items and uploads up to 96 MiB. Oversized, edited or unavailable originals are held, never fetched from iCloud.',
             ),

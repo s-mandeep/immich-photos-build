@@ -90,7 +90,7 @@ class DeleteAction extends AssetActionBuilder {
             .read(v5SyncProvider)
             .run(
               V5Action.selectedTrash,
-              selection: ids,
+              selection: [for (final a in selected) (remote: a.remoteId!, local: a.localId, checksum: a.checksum)],
               progress: (_) {},
               confirm: (title, body, accept) => v5Confirm(context, title, body, accept),
             );
@@ -102,7 +102,7 @@ class DeleteAction extends AssetActionBuilder {
           context: context,
           builder: (ctx) => AlertDialog(
             title: const Text('Trash review'),
-            content: Text(report),
+            content: SingleChildScrollView(child: Text(report)),
             actions: [TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('OK'))],
           ),
         );

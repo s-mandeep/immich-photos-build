@@ -28,7 +28,12 @@ class MirrorApiImpl: NSObject {
         result(PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized)
       case "v5Fixture":
         V5Local.makeFixture(result)
-      case "v5Export", "v5Inspect", "v5AlbumCatalog", "v5Members":
+      case "v5RemoveReviewed":
+        V5Local.removeReviewed(call.arguments as? [String: Any] ?? [:], result)
+      case "v5Export", "v5Inspect", "v5AlbumCatalog", "v5Members", "v5Presence", "v5TrialMembers":
+        if call.method == "v5Presence" && UIApplication.shared.applicationState != .active {
+          result(FlutterError(code: "inactive", message: "Verification paused", details: nil)); return
+        }
         let args = call.arguments as? [String: Any] ?? [:]
         v5Work.async {
           let answer: Any
@@ -39,7 +44,12 @@ class MirrorApiImpl: NSObject {
           } catch {
             answer = FlutterError(code: "unavailable", message: "Local original unavailable", details: nil)
           }
-          DispatchQueue.main.async { result(answer) }
+          DispatchQueue.main.async {
+            if call.method == "v5Presence" && (!V5Local.authorized || UIApplication.shared.applicationState != .active) {
+              result(FlutterError(code: "interrupted", message: "Photos verification interrupted", details: nil)); return
+            }
+            result(answer)
+          }
         }
       case "existing":
         let args = call.arguments as? [String: Any]
@@ -363,8 +373,81 @@ private enum V5Local {
     Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000)
   }
 
+  private static func deletable(_ asset: PHAsset) -> Bool {
+    let resources = PHAssetResource.assetResources(for: asset)
+    return safe(asset) && !asset.mediaSubtypes.contains(.photoLive) && asset.canPerform(.delete)
+      && resources.count == 1 && (resources[0].type == .photo || resources[0].type == .video)
+  }
+
+  // The generic editor can echo the requested ids on success even if its fetch
+  // was partial. Submit exactly the reviewed PhotoKit objects, once, or none.
+  static func removeReviewed(_ args: [String: Any], _ result: @escaping FlutterResult) {
+    guard authorized, UIApplication.shared.applicationState == .active,
+          let ids = args["ids"] as? [String], !ids.isEmpty, ids.count <= 5,
+          let versions = args["modified"] as? [String: NSNumber], versions.count == ids.count,
+          Set(ids) == Set(versions.keys) else {
+      result(FlutterError(code: "reviewInterrupted", message: "Review interrupted", details: nil)); return
+    }
+    let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+    var assets = [PHAsset]()
+    fetched.enumerateObjects { asset, _, _ in
+      if deletable(asset), versions[asset.localIdentifier]?.int64Value == modified(asset) { assets.append(asset) }
+    }
+    let checked = assets.map { $0.localIdentifier }
+    guard checked.count == ids.count, Set(checked) == Set(ids), authorized,
+          UIApplication.shared.applicationState == .active else {
+      result(FlutterError(code: "originalChanged", message: "Photo selection changed", details: nil)); return
+    }
+    PHPhotoLibrary.shared().performChanges({
+      PHAssetChangeRequest.deleteAssets(assets as NSArray)
+    }) { success, error in
+      DispatchQueue.main.async {
+        guard success && error == nil else { result([String]()); return }
+        result(checked)
+      }
+    }
+  }
+
   static func read(_ method: String, _ args: [String: Any]) throws -> Any {
     guard authorized else { throw Failure.permission }
+    if method == "v5Presence" {
+      guard let ids = args["ids"] as? [String], !ids.isEmpty, ids.count <= 5,
+            Set(ids).count == ids.count, !ids.contains("") else { throw Failure.unavailable }
+      let options = PHFetchOptions()
+      options.includeHiddenAssets = true
+      options.includeAllBurstAssets = true
+      let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options)
+      var found = Set<String>()
+      assets.enumerateObjects { asset, _, _ in found.insert(asset.localIdentifier) }
+      guard found.count == assets.count, found.isSubset(of: Set(ids)) else { throw Failure.unavailable }
+      if found.isEmpty {
+        // An empty/unavailable library is not a negative observation. Only a
+        // one-item count is needed; no other identifiers leave PhotoKit.
+        let probe = PHFetchOptions()
+        probe.fetchLimit = 1
+        guard PHAsset.fetchAssets(with: probe).count > 0 else { throw Failure.unavailable }
+      }
+      guard authorized else { throw Failure.permission }
+      return Dictionary(uniqueKeysWithValues: ids.map { ($0, found.contains($0)) })
+    }
+    if method == "v5TrialMembers" {
+      guard let id = args["album"] as? String, let name = args["name"] as? String,
+            let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject,
+            album.assetCollectionType == .album, album.assetCollectionSubtype == .albumRegular,
+            album.localizedTitle == name else { throw Failure.unavailable }
+      let options = PHFetchOptions()
+      options.includeHiddenAssets = true
+      options.includeAllBurstAssets = true
+      options.fetchLimit = 3
+      let members = PHAsset.fetchAssets(in: album, options: options)
+      guard members.count == 2 else { throw Failure.budget }
+      var ids = [String]()
+      members.enumerateObjects { asset, _, _ in
+        if asset.mediaType == .image, deletable(asset) { ids.append(asset.localIdentifier) }
+      }
+      guard authorized, ids.count == 2 else { throw Failure.unavailable }
+      return ids
+    }
     if method == "v5AlbumCatalog" {
       var result = [[String: String]]()
       for type in [PHAssetCollectionType.album, .smartAlbum] {
@@ -397,10 +480,8 @@ private enum V5Local {
       var found = [String: [String: Any]]()
       PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
         guard safe(asset) else { return }
-        let resources = PHAssetResource.assetResources(for: asset)
-        let single = resources.count == 1 && (resources[0].type == .photo || resources[0].type == .video)
         found[asset.localIdentifier] = ["favorite": asset.isFavorite, "modifiedMs": modified(asset),
-          "deletable": single && !asset.mediaSubtypes.contains(.photoLive) && asset.canPerform(.delete)]
+          "deletable": deletable(asset)]
       }
       return found
     }

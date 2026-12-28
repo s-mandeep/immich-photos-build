@@ -69,7 +69,7 @@ class _BackupAlbumSelectionPageState extends ConsumerState<BackupAlbumSelectionP
 
     if (enableSyncUploadAlbum && selectedAlbums.isNotEmpty) {
       if (CurrentPlatform.isIOS) {
-        if (IosBackup.allowed(owner: user.id)) {
+        if (IosBackup.enabled(user.id)) {
           unawaited(ref.read(v5SyncProvider).organize());
         }
         return;

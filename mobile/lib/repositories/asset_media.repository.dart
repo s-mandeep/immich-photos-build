@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/constants.dart';
@@ -48,9 +49,22 @@ class AssetMediaRepository {
     return false;
   }
 
-  Future<List<String>> deleteAll(List<String> ids, {bool trash = true, bool reviewed = false}) async {
+  Future<List<String>> removeReviewed(List<String> ids, Map<String, int> modified) async {
+    if (!CurrentPlatform.isIOS ||
+        ids.isEmpty ||
+        ids.length > v5DeleteLimit ||
+        ids.toSet().length != ids.length ||
+        modified.length != ids.length ||
+        !ids.every(modified.containsKey)) {
+      return [];
+    }
+    const channel = MethodChannel('immich.fork/mirror');
+    return await channel.invokeListMethod<String>('v5RemoveReviewed', {'ids': ids, 'modified': modified}) ?? [];
+  }
+
+  Future<List<String>> deleteAll(List<String> ids, {bool trash = true}) async {
     // Stock cleanup/locking must never remove phone copies around the v5 review.
-    if (CurrentPlatform.isIOS && (!reviewed || !trash || ids.isEmpty || ids.length > v5DeleteLimit)) {
+    if (CurrentPlatform.isIOS) {
       return [];
     }
     if (trash && CurrentPlatform.isAndroid && await _androidSupportsTrash()) {

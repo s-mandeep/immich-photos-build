@@ -195,7 +195,7 @@ class WebsocketNotifier extends StateNotifier<WebsocketState> {
       return;
     }
     if (CurrentPlatform.isIOS) {
-      if (IosBackup.allowed()) {
+      if (IosBackup.enabled()) {
         unawaited(_ref.read(v5SyncProvider).organize());
       }
     } else {

@@ -47,7 +47,11 @@ jobs:
 
       - name: Run fork unit tests
         working-directory: ./mobile
-        run: flutter test test/unit/mirror_sync_planner_test.dart test/unit/library_link_matcher_test.dart test/unit/library_album_planner_test.dart
+        run: >-
+          flutter test test/unit/mirror_sync_planner_test.dart test/unit/library_link_matcher_test.dart
+          test/unit/library_album_planner_test.dart test/unit/v5_delete_fixture_test.dart
+          test/unit/v5_service_test.dart test/unit/v5_batches_test.dart test/unit/v5_worker_reuse_test.dart
+          test/unit/ios_backup_page_test.dart test/unit/presentation/actions/delete_action_test.dart
 
       - name: Select newest Xcode on the runner (device_info_plus needs the iOS 26+ SDK)
         run: |

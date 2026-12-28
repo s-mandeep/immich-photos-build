@@ -36,6 +36,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:openapi/api.dart' as api;
 
 import '../fixtures/asset.stub.dart';
+import '../fixtures/v5_review.dart';
 import '../infrastructure/repository.mock.dart';
 import '../mocks/asset_entity.mock.dart';
 import '../service.mocks.dart';
@@ -107,6 +108,10 @@ void main() {
   late bool phonePresent;
   late bool permitted;
   late bool acknowledged;
+  late int presenceChecks;
+  late int staleReads;
+  late Future<void> Function()? onAcknowledged;
+  late Object? Function(int)? readAfter;
   late bool uploaded;
   late bool dropReply;
   late bool phoneStar;
@@ -159,6 +164,10 @@ void main() {
     phonePresent = true;
     permitted = true;
     acknowledged = true;
+    presenceChecks = 0;
+    staleReads = 0;
+    onAcknowledged = null;
+    readAfter = null;
     uploaded = false;
     dropReply = false;
     phoneStar = false;
@@ -235,12 +244,13 @@ void main() {
       log.add('soft-trash');
       serverTrash = true;
     });
-    when(() => media.deleteAll([local], reviewed: true)).thenAnswer((_) async {
+    when(() => media.removeReviewed([local], {local: 7})).thenAnswer((_) async {
       if (!serverTrash || !permitted || !acknowledged) {
         return [];
       }
       log.add('phone-delete');
       phonePresent = false;
+      await onAcknowledged?.call();
       return [local];
     });
     binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
@@ -268,8 +278,18 @@ void main() {
           return {'id': local, 'name': name, 'checksum': digest};
         case 'fullAccess':
           return permitted;
-        case 'existing':
-          return phonePresent ? [local] : <String>[];
+        case 'v5Presence':
+          expect(call.arguments['ids'], [local]);
+          if (log.contains('phone-delete')) {
+            presenceChecks++;
+            if (readAfter != null) {
+              return readAfter!(presenceChecks);
+            }
+            if (presenceChecks <= staleReads) {
+              return {local: true};
+            }
+          }
+          return {local: phonePresent};
         case 'v5Inspect':
           return {
             if (phonePresent) local: {'favorite': phoneStar, 'modifiedMs': 7, 'deletable': true},
@@ -415,16 +435,7 @@ void main() {
     await expectLater(link.link((_) {}), throwsStateError);
     verifyZeroInteractions(sync);
     verifyZeroInteractions(albums);
-    await store.put(
-      StoreKey.v5Proof,
-      proof.finish(V5Removal.removed, (
-        id: remote,
-        owner: owner,
-        checksum: digest,
-        trashed: true,
-        eligible: true,
-      )).encode(),
-    );
+    await store.put(StoreKey.v5Proof, (await reviewedFixture(proof)).encode());
     expect(await check(), isNull);
     expect(guard.current('old-proof', automatic: true), isFalse);
     phoneBytes = null;
@@ -504,16 +515,7 @@ void main() {
       await foreground();
       expect(await bg.uploadBackupCandidates(owner), 0);
       verifyZeroInteractions(backup);
-      await store.put(
-        StoreKey.v5Proof,
-        proof.finish(V5Removal.removed, (
-          id: remote,
-          owner: owner,
-          checksum: digest,
-          trashed: true,
-          eligible: true,
-        )).encode(),
-      );
+      await store.put(StoreKey.v5Proof, (await reviewedFixture(proof)).encode());
       when(() => space.diskAvailableRaw).thenReturn(10 * v5MiB);
       await foreground();
       expect(await bg.uploadBackupCandidates(owner), 0);
@@ -699,7 +701,14 @@ void main() {
   test('a prior or broken proof does not start bulk operations, even on a different account', () async {
     for (final raw in ['', '{', proof.encode()]) {
       await store.put(StoreKey.v5Proof, raw);
-      for (final action in [V5Action.latest, V5Action.metadata, V5Action.reviewTrash, V5Action.selectedTrash]) {
+      for (final action in [
+        V5Action.trial,
+        V5Action.closeReview,
+        V5Action.latest,
+        V5Action.metadata,
+        V5Action.reviewTrash,
+        V5Action.selectedTrash,
+      ]) {
         expect(await run(action), contains('Test deletion first'));
       }
     }
@@ -719,7 +728,8 @@ void main() {
       expect(V5SyncService.proof?.passed, false);
       expect(await run(V5Action.checkCard), contains('Passed:'));
       expect(log, ['soft-trash', 'phone-delete']);
-      expect(temps.length, 2);
+      expect(presenceChecks, 2);
+      expect(temps.length, 3);
       expect(temps.any((file) => file.existsSync()), false);
       expect(V5SyncService.proof?.passed, true);
       verifyNever(() => deletes.delete(any(), true));
@@ -738,6 +748,157 @@ void main() {
     verifyZeroInteractions(deletes);
     expect(log, ['phone-delete']);
   });
+  test('build 7: missing phone with matching Trash never passes; recover only that card and review anew', () async {
+    await store.put(StoreKey.v5Proof, proof.encode());
+    serverTrash = true;
+    phonePresent = false;
+    expect(await run(V5Action.verifyOnly), contains('No saved removal receipt'));
+    final report = await run(V5Action.checkCard);
+    expect(report, contains('Build 7 did not save one'));
+    expect(report, contains('Recover only the labelled card'));
+    expect(IosBackup.allowed(), false);
+    expect(V5SyncService.proof?.pending, isNull);
+    verifyZeroInteractions(media);
+    verifyZeroInteractions(deletes);
+    phonePresent = true;
+    staleReads = 1;
+    await SettingsRepository.instance.write(.backupEnabled, true);
+    expect(await run(V5Action.checkCard), contains('Passed:'));
+    expect(IosBackup.allowed(), true);
+    expect(IosBackup.enabled(), false);
+    expect(presenceChecks, 3);
+    expect(log, ['phone-delete']);
+    expect(await service.organize(onResume: true), contains('Automatic backup is off'));
+    verifyZeroInteractions(sync);
+    verifyZeroInteractions(albums);
+  });
+
+  test('iOS approval while inactive survives full Store restart; verify-only cannot prompt or delete again', () async {
+    await store.put(StoreKey.v5Proof, proof.encode());
+    serverTrash = true;
+    onAcknowledged = () async => binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    expect(await run(V5Action.checkCard), contains('Verify removal only'));
+    expect(V5SyncService.proof?.pending?.acknowledged, [local]);
+    expect(IosBackup.allowed(), false);
+    expect(presenceChecks, 0);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await store.dispose();
+    store = await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
+    service = V5SyncService(db, client, sync, uploads, deletes, albums, media, network);
+    expect(await service.organize(onResume: true), contains('Test deletion first'));
+    expect(V5SyncService.proof?.pending?.pairs, [proof.pair]);
+    expect(
+      await service.run(
+        V5Action.verifyOnly,
+        confirm: (_, _, _) => throw StateError('Unexpected prompt'),
+        progress: (_) {},
+      ),
+      contains('Passed:'),
+    );
+    expect(await run(V5Action.verifyOnly), contains('No saved removal receipt'));
+    expect(presenceChecks, 2);
+    expect(log, ['phone-delete']);
+    expect(temps, hasLength(2));
+    verifyZeroInteractions(deletes);
+    verifyZeroInteractions(sync);
+  });
+
+  test('stop at iOS acknowledgement and lost then recovered permission only retry verification', () async {
+    await store.put(StoreKey.v5Proof, proof.encode());
+    serverTrash = true;
+    onAcknowledged = () async => V5SyncService.cancelActive();
+    expect(await run(V5Action.checkCard), contains('receipt saved'));
+    expect(IosBackup.allowed(), isFalse);
+    permitted = false;
+    expect(await run(V5Action.verifyOnly), contains('Full Photos access'));
+    permitted = true;
+    readAfter = (n) {
+      permitted = false;
+      return {local: false};
+    };
+    expect(await run(V5Action.checkCard), contains('Full Photos access'));
+    expect(IosBackup.allowed(), false);
+    readAfter = null;
+    permitted = true;
+    expect(await run(V5Action.verifyOnly), contains('Passed:'));
+    expect(log, ['phone-delete']);
+    expect(presenceChecks, 3);
+  });
+
+  test('null, partial, channel error and unchanging visible target never promote the saved receipt', () async {
+    await store.put(StoreKey.v5Proof, proof.encode());
+    serverTrash = true;
+    readAfter = (_) => null;
+    expect(await run(V5Action.checkCard), contains('complete presence check'));
+    for (final invalid in [
+      {},
+      {'wrong': false},
+      {local: false, 'another': true},
+    ]) {
+      readAfter = (_) => invalid;
+      expect(await run(V5Action.verifyOnly), contains('complete presence check'));
+    }
+    readAfter = (_) => throw PlatformException(code: 'unavailable');
+    expect(await run(V5Action.checkCard), contains('unavailable'));
+    final previous = presenceChecks;
+    readAfter = (_) => {local: true};
+    expect(await run(V5Action.verifyOnly), contains('still shows'));
+    expect(presenceChecks - previous, 6);
+    expect(V5SyncService.proof?.passed, false);
+    expect(V5SyncService.proof?.pending, isNotNull);
+    expect(log, ['phone-delete']);
+    verifyZeroInteractions(sync);
+  });
+
+  test('account switched during acknowledgement never receives the pass or prompts for the other user', () async {
+    await store.put(StoreKey.v5Proof, proof.encode());
+    serverTrash = true;
+    final original = store.get(StoreKey.currentUser);
+    onAcknowledged = () => store.put(StoreKey.currentUser, original.copyWith(id: 'other'));
+    expect(await run(V5Action.checkCard), contains('account changed'));
+    expect(V5SyncService.proof, isNull);
+    expect(await run(V5Action.verifyOnly), contains('No saved removal receipt'));
+    await store.put(StoreKey.currentUser, original);
+    await store.put(StoreKey.serverEndpoint, 'other');
+    expect(await run(V5Action.verifyOnly), contains('No saved removal receipt'));
+    await store.put(StoreKey.serverEndpoint, endpoint);
+    expect(V5SyncService.proof?.passed, false);
+    expect(await run(V5Action.verifyOnly), contains('Passed:'));
+    expect(log, ['phone-delete']);
+  });
+
+  test(
+    'live post-ack server restore, disabled Trash, edited original, different owner, missing and 404 all hold',
+    () async {
+      await store.put(StoreKey.v5Proof, proof.encode());
+      serverTrash = true;
+      onAcknowledged = () async => serverTrash = false;
+      expect(await run(V5Action.checkCard), contains('restored or not in Trash'));
+      serverTrash = true;
+      when(() => features.trash).thenReturn(false);
+      expect(await run(V5Action.verifyOnly), contains('Permanent deletion is blocked'));
+      when(() => features.trash).thenReturn(true);
+      when(() => item.isEdited).thenReturn(true);
+      expect(await run(V5Action.verifyOnly), contains('no longer eligible'));
+      when(() => item.isEdited).thenReturn(false);
+      when(() => item.originalFileName).thenReturn('other.png');
+      expect(await run(V5Action.verifyOnly), contains('name changed'));
+      when(() => item.originalFileName).thenReturn(name);
+      when(() => item.ownerId).thenReturn('other');
+      expect(await run(V5Action.verifyOnly), contains('owner not verified'));
+      when(() => assets.getAssetInfo(remote, abortTrigger: any(named: 'abortTrigger'))).thenAnswer((_) async => null);
+      expect(await run(V5Action.verifyOnly), contains('not verified'));
+      when(
+        () => assets.getAssetInfo(remote, abortTrigger: any(named: 'abortTrigger')),
+      ).thenThrow(api.ApiException(404, 'fixture only'));
+      expect(await run(V5Action.verifyOnly), contains('404'));
+      expect(V5SyncService.proof?.passed, false);
+      expect(V5SyncService.proof?.pending, isNotNull);
+      expect(log, ['phone-delete']);
+      verifyZeroInteractions(deletes);
+    },
+  );
+
   test('401 and limited access stop before any backup or delete', () async {
     await store.put(StoreKey.v5Proof, proof.encode());
     permitted = false;
@@ -751,5 +912,428 @@ void main() {
     verifyZeroInteractions(uploads);
     verifyZeroInteractions(media);
     verifyZeroInteractions(deletes);
+  });
+  group('two ordinary originals, the production runner, native bridge and Drift index', () {
+    const first = 'first';
+    const second = 'second';
+    const control = 'unrelated';
+    const keys = [first, second, control];
+    String serverId(String id) => 'remote-$id';
+    List<int> data(String id) => utf8.encode('disposable original: $id');
+    String hash(String id) => base64Encode(sha1.convert(data(id)).bytes);
+    V5Selected selection(String id) => (remote: serverId(id), local: id, checksum: hash(id));
+    late Set<String> phone;
+    late Set<String> cloud;
+    late Set<String> trashed;
+    late List<String> members;
+    late List<String> prompts;
+    late List<String> removals;
+    late List<String> uploadsSent;
+    late List<String> serverWrites;
+    late Map<String, int> reads;
+    late bool cancelIOS;
+    late bool interrupt;
+    late bool unavailable;
+    late String? changed;
+    late AssetMediaRepository native;
+
+    Future<bool?> consent(String title, String body, String accept) async {
+      prompts.add('$title\n$body');
+      return true;
+    }
+
+    Future<String> action(V5Action action, {List<V5Selected> selected = const [], V5Confirm? decide, V5Pick? pick}) =>
+        service.run(action, selection: selected, progress: (_) {}, confirm: decide ?? consent, pick: pick);
+
+    Future<void> stage() async {
+      final result = await action(V5Action.trial);
+      expect(result, contains('Two active pairs verified'), reason: result);
+      expect(uploadsSent, [first, second]);
+      expect(prompts.single, contains('first.jpg'));
+      expect(prompts.single, contains('second.jpg'));
+      expect(prompts.single, isNot(contains('unrelated.jpg')));
+      expect((await db.localAssetRepository.getById(first))?.checksum, hash(first));
+      expect((await db.localAssetRepository.getById(second))?.checksum, hash(second));
+      expect(IosBackup.enabled(), false);
+      expect(removals, isEmpty);
+      expect(serverWrites, isEmpty);
+      prompts.clear();
+    }
+
+    setUp(() async {
+      await store.put(StoreKey.v5Proof, (await reviewedFixture(proof)).encode());
+      phone = {...keys};
+      cloud = {control};
+      trashed = {};
+      members = [first, second];
+      prompts = [];
+      removals = [];
+      uploadsSent = [];
+      serverWrites = [];
+      reads = {};
+      cancelIOS = false;
+      interrupt = false;
+      unavailable = false;
+      changed = null;
+      native = AssetMediaRepository(MockNativeSyncApi(), MockStorageRepository());
+      service = V5SyncService(db, client, sync, uploads, deletes, albums, native, network);
+      final user = store.get(StoreKey.currentUser);
+      await db.customStatement('INSERT INTO user_entity(id,name,email) VALUES(?,?,?)', [owner, user.name, user.email]);
+      await db.customStatement('INSERT INTO local_album_entity(id,name,backup_selection) VALUES(?,?,0)', [
+        'trial',
+        'Two stills',
+      ]);
+      await db.customStatement('INSERT INTO local_album_entity(id,name,backup_selection) VALUES(?,?,1)', [
+        'other',
+        'Other',
+      ]);
+      for (final id in keys) {
+        await db.customStatement('INSERT INTO local_asset_entity(id,name,type,created_at,checksum) VALUES(?,?,1,?,?)', [
+          id,
+          '$id.jpg',
+          captured.toIso8601String(),
+          id == control ? hash(id) : null,
+        ]);
+        await db.customStatement('INSERT INTO local_album_asset_entity(asset_id,album_id) VALUES(?,?)', [
+          id,
+          id == control ? 'other' : 'trial',
+        ]);
+        final entry = _Info();
+        when(() => entry.id).thenReturn(serverId(id));
+        when(() => entry.ownerId).thenReturn(owner);
+        when(() => entry.checksum).thenAnswer((_) => hash(id == changed ? 'edited' : id));
+        when(() => entry.originalFileName).thenReturn('$id.jpg');
+        when(() => entry.isTrashed).thenAnswer((_) => trashed.contains(id));
+        when(() => entry.isOffline).thenReturn(false);
+        when(() => entry.isEdited).thenReturn(false);
+        when(() => entry.visibility).thenReturn(api.AssetVisibility.timeline);
+        when(() => entry.libraryId).thenReturn(const api.Optional.absent());
+        when(() => entry.livePhotoVideoId).thenReturn(const api.Optional.absent());
+        when(
+          () => assets.getAssetInfo(serverId(id), abortTrigger: any(named: 'abortTrigger')),
+        ).thenAnswer((_) async => cloud.contains(id) ? entry : null);
+      }
+      when(() => sync.syncLocalChecked()).thenAnswer((_) async {});
+      when(() => sync.syncRemote()).thenAnswer((_) async {
+        for (final id in cloud) {
+          await db.customStatement(
+            'INSERT OR IGNORE INTO remote_asset_entity(id,name,type,owner_id,checksum,visibility) VALUES(?,?,1,?,?,0)',
+            [serverId(id), '$id.jpg', owner, hash(id)],
+          );
+          await db.customStatement('UPDATE remote_asset_entity SET deleted_at = ? WHERE id = ?', [
+            trashed.contains(id) ? captured.toIso8601String() : null,
+            serverId(id),
+          ]);
+        }
+        return true;
+      });
+      when(() => assets.checkBulkUpload(any(), abortTrigger: any(named: 'abortTrigger'))).thenAnswer((call) async {
+        final part = (call.positionalArguments.single as api.AssetBulkUploadCheckDto).assets.single;
+        final id = keys.singleWhere((key) => hash(key) == part.checksum);
+        expect(id, isNot(control));
+        return api.AssetBulkUploadCheckResponseDto(
+          results: [
+            if (!cloud.contains(id))
+              api.AssetBulkUploadCheckResult(id: part.id, action: api.AssetUploadAction.accept)
+            else
+              api.AssetBulkUploadCheckResult(
+                id: part.id,
+                action: api.AssetUploadAction.reject,
+                assetId: api.Optional.present(serverId(id)),
+                reason: const api.Optional.present(api.AssetRejectReason.duplicate),
+                isTrashed: api.Optional.present(trashed.contains(id)),
+              ),
+          ],
+        );
+      });
+      when(
+        () => uploads.uploadFile(
+          file: any(named: 'file'),
+          originalFileName: any(named: 'originalFileName'),
+          fields: any(named: 'fields'),
+          cancelToken: any(named: 'cancelToken'),
+          logContext: 'v5 foreground',
+          retryTransport: false,
+        ),
+      ).thenAnswer((call) async {
+        final id = (call.namedArguments[#fields] as Map)['deviceAssetId'] as String;
+        expect(members, contains(id));
+        expect(id, isNot(control));
+        expect(await (call.namedArguments[#file] as File).readAsBytes(), data(id));
+        uploadsSent.add(id);
+        cloud.add(id);
+        return UploadResult.success(remoteAssetId: serverId(id));
+      });
+      when(() => deletes.delete(any(), false)).thenAnswer((call) async {
+        final requested = call.positionalArguments.first as List<String>;
+        for (final key in requested) {
+          final id = keys.singleWhere((id) => serverId(id) == key);
+          expect(id, isNot(control));
+          serverWrites.add(id);
+          trashed.add(id);
+        }
+      });
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'fullAccess':
+            return permitted;
+          case 'freeBytes':
+            return phoneBytes;
+          case 'v5TrialMembers':
+            expect(call.arguments['album'], 'trial');
+            expect(call.arguments['name'], 'Two stills');
+            return members;
+          case 'v5Inspect':
+            final ids = (call.arguments['ids'] as List).cast<String>();
+            return {
+              for (final id in ids)
+                if (phone.contains(id)) id: {'modifiedMs': 11, 'deletable': true, 'favorite': false},
+            };
+          case 'v5Export':
+            final id = call.arguments['id'] as String;
+            expect(id, isNot(control));
+            expect(phone, contains(id));
+            final f = File(
+              '${Directory.systemTemp.path}${Platform.pathSeparator}immich-v5-fixture-$pid-${DateTime.now().microsecondsSinceEpoch}',
+            );
+            temps.add(f);
+            await f.create(exclusive: true);
+            await f.writeAsBytes(data(id));
+            return {
+              'path': f.path,
+              'name': '$id.jpg',
+              'bytes': data(id).length,
+              'checksum': hash(id),
+              'favorite': false,
+              'isVideo': false,
+              'createdMs': captured.millisecondsSinceEpoch,
+              'modifiedMs': 11,
+            };
+          case 'v5RemoveReviewed':
+            final id = (call.arguments['ids'] as List).single as String;
+            expect(call.arguments['modified'], {id: 11});
+            expect(id, isNot(control));
+            expect(trashed, contains(id));
+            expect(permitted, true);
+            removals.add(id);
+            if (cancelIOS) {
+              return <String>[];
+            }
+            phone.remove(id);
+            if (interrupt) {
+              V5SyncService.cancelActive();
+            }
+            return [id];
+          case 'v5Presence':
+            final id = (call.arguments['ids'] as List).single as String;
+            final count = reads.update(id, (v) => v + 1, ifAbsent: () => 1);
+            if (unavailable) {
+              return null;
+            }
+            return {id: count == 1 || phone.contains(id)};
+          default:
+            throw StateError('Unexpected side effect: ${call.method}');
+        }
+      });
+    });
+
+    tearDown(() {
+      expect(phone, contains(control));
+      expect(removals, isNot(contains(control)));
+      expect(serverWrites, isNot(contains(control)));
+      expect(temps.any((f) => f.existsSync()), false);
+      verifyNever(() => deletes.delete(any(), true));
+      verifyZeroInteractions(albums);
+    });
+
+    test(
+      'two fresh originals: selected Delete then independent web Trash each verify one receipt and leave control alone',
+      () async {
+        await stage();
+        expect(await native.deleteAll([control]), isEmpty);
+        expect(await native.removeReviewed([first, second], {first: 11}), isEmpty);
+        expect(await action(V5Action.selectedTrash, selected: [selection(first)]), contains('Phone review: 1 removed'));
+        expect(serverWrites, [first]);
+        expect(prompts, hasLength(2));
+        expect(prompts.every((s) => s.contains('first.jpg') && !s.contains('second.jpg')), true);
+        expect(removals, [first]);
+        expect(reads[first], 3);
+        expect(phone, {second, control});
+        expect(await db.localAssetRepository.getById(first), isNull);
+        prompts.clear();
+        trashed.add(second); // independent web operation; never a service server write
+        expect(await action(V5Action.reviewTrash), contains('Phone review: 1 removed'));
+        expect(prompts.single, contains('second.jpg'));
+        expect(removals, [first, second]);
+        expect(reads[second], 3);
+        expect(serverWrites, [first]);
+        expect(uploadsSent, [first, second]);
+        expect(phone, {control});
+        expect(await action(V5Action.reviewTrash), contains('No eligible phone copies'));
+        expect(removals, [first, second]);
+      },
+    );
+
+    test(
+      'server cancel, changed server, mismatched selection and duplicate local pairing all stop before server write',
+      () async {
+        await stage();
+        expect(
+          await action(V5Action.selectedTrash, selected: [selection(first)], decide: (_, _, _) async => false),
+          contains('No deletion requested'),
+        );
+        expect(
+          await action(
+            V5Action.selectedTrash,
+            selected: [selection(first)],
+            decide: (_, _, _) async {
+              changed = first;
+              return true;
+            },
+          ),
+          contains('Server selection changed'),
+        );
+        changed = null;
+        expect(
+          await action(
+            V5Action.selectedTrash,
+            selected: [(remote: serverId(first), local: control, checksum: hash(first))],
+          ),
+          contains('matching phone copies'),
+        );
+        await db.customStatement('UPDATE local_asset_entity SET checksum = ? WHERE id = ?', [hash(first), second]);
+        expect(await action(V5Action.selectedTrash, selected: [selection(first)]), contains('matching phone copies'));
+        expect(serverWrites, isEmpty);
+        expect(removals, isEmpty);
+      },
+    );
+
+    test('app Keep persists and no subsequent web review re-prompts for the declined photo', () async {
+      await stage();
+      final report = await action(
+        V5Action.selectedTrash,
+        selected: [selection(first)],
+        decide: (_, _, button) async => button == 'Trash on server',
+      );
+      expect(report, contains('Kept on iPhone'));
+      expect(await action(V5Action.reviewTrash), contains('No eligible phone copies'));
+      expect(phone, contains(first));
+      expect(serverWrites, [first]);
+      expect(removals, isEmpty);
+      expect(prompts, isEmpty);
+    });
+
+    test('mixed web discovery never preselects a batch; dismissal and Keep affect only the chosen pair', () async {
+      await stage();
+      await action(V5Action.reviewTrash); // establish a previously active unrelated pair
+      trashed.addAll([control, second]);
+      expect(await action(V5Action.reviewTrash), contains('No single photo selected'));
+      expect(await action(V5Action.reviewTrash, pick: (labels) async => null), contains('No single photo selected'));
+      expect(prompts, isEmpty);
+      var picked = 0;
+      Future<int?> choose(List<String> labels) async {
+        picked++;
+        expect(labels, hasLength(2));
+        return labels.indexWhere((s) => s.startsWith('second.jpg'));
+      }
+
+      expect(await action(V5Action.reviewTrash, pick: choose, decide: (_, _, _) async => null), contains('cancelled'));
+      expect(
+        await action(V5Action.reviewTrash, pick: choose, decide: (_, _, _) async => false),
+        contains('Kept on iPhone'),
+      );
+      expect(picked, 2);
+      trashed.remove(control);
+      expect(await action(V5Action.reviewTrash), contains('No eligible phone copies'));
+      expect(removals, isEmpty);
+      expect(serverWrites, isEmpty);
+    });
+
+    test('web approval, missing readback and restart verify only the receipt, not a new candidate', () async {
+      await stage();
+      trashed.add(second);
+      unavailable = true;
+      expect(await action(V5Action.reviewTrash), contains('Verify removal only'));
+      expect(V5SyncService.proof?.pending?.pairs.single.local, second);
+      expect(V5SyncService.proof?.passed, true);
+      await db.localAssetRepository.deleteAssets([second]); // simulated local index refresh
+      await store.dispose();
+      store = await StoreService.init(storeRepository: StoreRepository(db), listenUpdates: false);
+      service = V5SyncService(db, client, sync, uploads, deletes, albums, native, network);
+      expect(await action(V5Action.selectedTrash, selected: [selection(first)]), contains('Finish the pending review'));
+      unavailable = false;
+      expect(await action(V5Action.reviewTrash), contains('Phone review: 1 removed'));
+      expect(V5SyncService.proof?.pending, isNull);
+      expect(prompts, hasLength(1));
+      expect(removals, [second]);
+      expect(serverWrites, isEmpty);
+      expect(phone, {first, control});
+    });
+
+    test('a restored web copy can end a pending review without claiming success or removing again', () async {
+      await stage();
+      trashed.add(second);
+      interrupt = true;
+      expect(await action(V5Action.reviewTrash), contains('Verify removal only'));
+      trashed.remove(second);
+      expect(await action(V5Action.verifyOnly), contains('restored or not in Trash'));
+      expect(await action(V5Action.closeReview, decide: (_, _, _) async => false), contains('Receipt kept'));
+      expect(V5SyncService.proof?.pending, isNotNull);
+      expect(await action(V5Action.closeReview), contains('closed without verification'));
+      expect(V5SyncService.proof?.pending, isNull);
+      expect(await action(V5Action.verifyOnly), contains('No saved removal receipt'));
+      expect(removals, [second]);
+      expect(serverWrites, isEmpty);
+    });
+
+    test('selected iOS cancellation is not Keep or a receipt, and resumed verification cannot call delete', () async {
+      await stage();
+      cancelIOS = true;
+      expect(await action(V5Action.selectedTrash, selected: [selection(first)]), contains('no removal receipt'));
+      expect(phone, contains(first));
+      expect(V5SyncService.proof?.pending, isNull);
+      expect(await action(V5Action.verifyOnly), contains('No saved removal receipt'));
+      cancelIOS = false;
+      interrupt = true;
+      expect(await action(V5Action.reviewTrash), contains('Verify removal only'));
+      expect(await action(V5Action.verifyOnly), contains('Phone review: 1 removed'));
+      expect(removals, [first, first]); // one refusal, one new review, no replay after acknowledgement
+      expect(serverWrites, [first]);
+    });
+
+    test(
+      'two-photo trial stops on switch, exclusions, extra members or a race and never expands to another album',
+      () async {
+        await SettingsRepository.instance.write(.backupEnabled, true);
+        expect(await action(V5Action.trial), contains('Turn off automatic backup'));
+        await SettingsRepository.instance.write(.backupEnabled, false);
+        await db.customStatement('UPDATE local_album_entity SET backup_selection=0 WHERE id=?', ['other']);
+        expect(await action(V5Action.trial), contains('Select only one regular album'));
+        await db.customStatement('UPDATE local_album_entity SET backup_selection=2 WHERE id=?', ['other']);
+        await db.customStatement('INSERT INTO local_album_asset_entity(asset_id,album_id) VALUES(?,?)', [
+          second,
+          'other',
+        ]);
+        expect(await action(V5Action.trial), contains('Select only one regular album'));
+        await db.customStatement('UPDATE local_album_entity SET backup_selection=1 WHERE id=?', ['other']);
+        members.add(control);
+        expect(await action(V5Action.trial), contains('Select only one regular album'));
+        members.removeLast();
+        expect(await action(V5Action.trial, decide: (_, _, _) async => false), contains('No trial requested'));
+        expect(
+          await action(
+            V5Action.trial,
+            decide: (_, _, _) async {
+              members[1] = control;
+              return true;
+            },
+          ),
+          contains('Select only one regular album'),
+        );
+        expect(uploadsSent, isEmpty);
+        expect(serverWrites, isEmpty);
+        expect(removals, isEmpty);
+      },
+    );
   });
 }

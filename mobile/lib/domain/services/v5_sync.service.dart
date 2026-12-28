@@ -22,6 +22,7 @@ import 'package:immich_mobile/domain/utils/v5_queries.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/network_capability_extensions.dart';
 import 'package:immich_mobile/extensions/platform_extensions.dart';
+import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/platform/connectivity_api.g.dart';
 import 'package:immich_mobile/providers/api.provider.dart';
 import 'package:immich_mobile/providers/background_sync.provider.dart';
@@ -42,8 +43,23 @@ part 'mirror_sync.service.dart';
 part 'v5_upload.dart';
 part 'v5_albums.dart';
 
-enum V5Action { createCard, trashCard, checkCard, latest, metadata, reviewTrash, selectedTrash, organize, onResume }
+enum V5Action {
+  createCard,
+  trashCard,
+  checkCard,
+  verifyOnly,
+  closeReview,
+  trial,
+  latest,
+  metadata,
+  reviewTrash,
+  selectedTrash,
+  organize,
+  onResume,
+}
 
+typedef V5Selected = ({String remote, String? local, String? checksum});
+typedef V5Pick = Future<int?> Function(List<String> labels);
 typedef V5Confirm = Future<bool?> Function(String title, String body, String accept);
 
 final v5SyncProvider = Provider(
@@ -101,7 +117,8 @@ class V5SyncService {
     V5Action action, {
     required V5Confirm confirm,
     required void Function(String) progress,
-    List<String> selection = const [],
+    List<V5Selected> selection = const [],
+    V5Pick? pick,
     bool organizeAlbums = true,
   }) async {
     if (!CurrentPlatform.isIOS || _active != null) {
@@ -112,7 +129,7 @@ class V5SyncService {
     if (user == null || endpoint == null || endpoint.isEmpty) {
       return _signIn;
     }
-    final pass = _Pass(this, user, endpoint, confirm, progress);
+    final pass = _Pass(this, user, endpoint, confirm, progress, pick);
     _active = pass;
     final deadline = Timer(const Duration(minutes: 4), pass.cancel);
     String result;
@@ -124,7 +141,14 @@ class V5SyncService {
     } on api.ApiException catch (e) {
       result = '${pass.summary}\n${_httpError(e.code)}';
     } on PlatformException catch (e) {
-      result = '${pass.summary}\nPhone step held (${e.code}). No cloud download attempted.';
+      final reason = switch (e.code) {
+        'inactive' || 'interrupted' => 'Photos check interrupted. Return to the foreground with full Photos access.',
+        'permission' => 'Full Photos access was lost. Limited access is not proof of deletion.',
+        'originalChanged' ||
+        'reviewInterrupted' => 'The phone selection changed or review was interrupted. No receipt.',
+        _ => 'Phone step held (${e.code}). No cloud download attempted.',
+      };
+      result = '${pass.summary}\n$reason';
     } on TimeoutException {
       result = '${pass.summary}\nTimed out. Recheck before retrying; an earlier request may have reached the server.';
     } catch (e) {
@@ -146,6 +170,7 @@ class V5SyncService {
 const _signIn = 'No verified sign-in. Sign in to this Immich account again, then retry. No queued retry.';
 String _httpError(int? code) => switch (code) {
   401 || 403 => _signIn,
+  404 => 'Server item not found (404). Absence is not a Trash confirmation.',
   429 => 'Server rate limit. Wait before retrying.',
   503 || 507 => 'Server unavailable or storage guard active. Check disk and wait; do not retry in a loop.',
   _ => 'Server request not confirmed (${code ?? 'network'}). Refresh and retry manually.',
@@ -165,10 +190,17 @@ class _Pass {
   final void Function(String) progress;
   final cancellation = Completer<void>();
   final notes = <String>[];
+  final V5Pick? pick;
   String? requiredProof;
-  _Pass(this.service, this.user, this.endpoint, this.confirm, this.progress);
+  bool awaitingVerification = false;
+  bool trial = false;
+  _Pass(this.service, this.user, this.endpoint, this.confirm, this.progress, this.pick);
 
-  String get summary => notes.join('\n');
+  String get summary => [
+    ...notes,
+    if (awaitingVerification)
+      'iOS receipt saved. In Backup, use Verify removal only. No second removal will be requested.',
+  ].join('\n');
   Drift get db => service.db;
   bool get sameAccount =>
       Store.tryGet(StoreKey.currentUser)?.id == user.id &&
@@ -177,7 +209,8 @@ class _Pass {
   bool get current =>
       !cancellation.isCompleted &&
       sameAccount &&
-      (requiredProof == null || V5SyncService.proof?.remote == requiredProof && V5SyncService.proof?.passed == true) &&
+      (!trial || !IosBackup.enabled(user.id)) &&
+      (requiredProof == null || V5SyncService.proof?.encode() == requiredProof) &&
       !Store.get(StoreKey.readonlyModeEnabled, false) &&
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
   void cancel() {
@@ -192,7 +225,16 @@ class _Pass {
     }
   }
 
-  Future<bool> fullAccess() async => await channel.invokeMethod<bool>('fullAccess') == true;
+  Future<bool> fullAccess() async =>
+      await channel.invokeMethod<bool>('fullAccess').timeout(const Duration(seconds: 4)) == true;
+
+  Future<Map<String, bool>?> presence(List<String> ids) async {
+    final result = await channel
+        .invokeMapMethod<String, bool>('v5Presence', {'ids': ids})
+        .timeout(const Duration(seconds: 4));
+    return result == null || result.length != ids.length || !ids.every(result.containsKey) ? null : Map.of(result);
+  }
+
   Future<T> request<T>(Future<T> call) => call.timeout(const Duration(seconds: 30));
 
   Future<void> authenticate({required bool requireIdleQueue}) async {
@@ -237,14 +279,17 @@ class _Pass {
     check();
     final item = await request(service.apiService.assetsApi.getAssetInfo(id, abortTrigger: cancellation.future));
     if (item == null || item.id != id || item.ownerId != user.id) {
-      throw const _Hold('Server identity not verified.');
+      throw const _Hold('Server item or owner not verified.');
     }
     check();
     return item;
   }
 
-  Future<V5Remote> remote(String id) async {
+  Future<V5Remote> remote(String id, {String? cardName}) async {
     final item = await info(id);
+    if (cardName != null && item.originalFileName != cardName) {
+      throw const _Hold('Test card name changed. Verification stopped.');
+    }
     return (
       owner: item.ownerId,
       id: item.id,
@@ -259,18 +304,69 @@ class _Pass {
     );
   }
 
-  Future<void> execute(V5Action action, List<String> selection, bool organizeAlbums) async {
+  Future<void> execute(V5Action action, List<V5Selected> selection, bool organizeAlbums) async {
     final proof = V5SyncService.proof;
     final pilot = const {V5Action.createCard, V5Action.trashCard, V5Action.checkCard}.contains(action);
-    if (!pilot && proof?.passed != true) {
+    final pending = proof?.pending;
+    final verify =
+        action == V5Action.verifyOnly ||
+        pending != null &&
+            (action == V5Action.checkCard && !proof!.passed || action == V5Action.reviewTrash && proof!.passed);
+    if (verify && pending == null) {
+      throw const _Hold('No saved removal receipt for this account. Verification did not request a deletion.');
+    }
+    if (!verify && !pilot && proof?.passed != true) {
       throw const _Hold('Test deletion first. No library changes.');
     }
     if (pilot && proof?.passed == true) {
       throw const _Hold('Test already passed.');
     }
-    requiredProof = pilot ? null : proof?.remote;
+    if (pending != null && !verify && action != V5Action.closeReview) {
+      throw const _Hold('Finish the pending review in Backup with Verify removal only.');
+    }
+    if (action == V5Action.onResume && !IosBackup.enabled(user.id)) {
+      throw const _Hold('Automatic backup is off. No album or favourite changes.');
+    }
+    trial = action == V5Action.trial;
+    if (trial && IosBackup.enabled(user.id)) {
+      throw const _Hold('Turn off automatic backup before the two-photo trial.');
+    }
+    requiredProof = proof?.encode();
+    awaitingVerification = verify;
     progress('Checking account and Photos access…');
-    await authenticate(requireIdleQueue: pilot || action == V5Action.latest);
+    await authenticate(
+      requireIdleQueue: pilot || action == V5Action.latest || action == V5Action.trial || verify && !proof!.passed,
+    );
+    if (action == V5Action.closeReview) {
+      if (pending == null || !proof!.passed) {
+        throw const _Hold('No ordinary review to close.');
+      }
+      final state = await _MirrorState.load(user.id, endpoint);
+      check();
+      if (await confirm(
+            'Close without verification?',
+            'Use this if you restored a copy or cannot finish the review. Discards this receipt without marking removal verified. Keeps any remaining phone copies. Does not delete or restore anything.',
+            'Close review',
+          ) !=
+          true) {
+        throw const _Hold('Receipt kept. Use Verify removal only.');
+      }
+      check();
+      state.declined.addAll(pending.pairs.map((p) => p.local));
+      await state.save();
+      check();
+      await Store.put(StoreKey.v5Proof, proof.closeUnverifiedReview().encode());
+      notes.add('Review closed without verification. No photo changed. Check both trashes separately.');
+      return;
+    }
+    if (verify) {
+      // Do not rebuild the pair list from a now-missing local index row. Only
+      // the acknowledged ids can be checked. No other work in this pass.
+      final state = proof!.passed ? await _MirrorState.load(user.id, endpoint) : null;
+      check();
+      await reviewPairs(pending!.pairs, '', state: state);
+      return;
+    }
     if (pilot) {
       await requireTrash();
       return testCard(action, proof);
@@ -280,6 +376,10 @@ class _Pass {
     await refresh();
     final state = await _MirrorState.load(user.id, endpoint);
     check();
+    if (action == V5Action.trial) {
+      await uploadTrial(state);
+      return;
+    }
     if (action == V5Action.selectedTrash) {
       await trashSelection(selection, state);
       return;
@@ -321,7 +421,7 @@ class _Pass {
         check();
         final data = await channel.invokeMapMethod<String, dynamic>('v5Fixture');
         if (data == null || !sameAccount) {
-          throw const _Hold('No test card identity returned.');
+          throw const _Hold('No test card details returned.');
         }
         proof = V5Proof.fixture(
           owner: user.id,
@@ -331,6 +431,7 @@ class _Pass {
           checksum: data['checksum'] as String,
         );
         await Store.put(StoreKey.v5Proof, proof.encode());
+        requiredProof = proof.encode();
       }
       final p = proof;
       final remoteId = await withExport(p.local, v5MiB, (file) async {
@@ -353,27 +454,30 @@ class _Pass {
     }
     final p = proof;
     final target = p.pair;
-    final before = await remote(target.remote);
-    if (!before.eligible || before.checksum != p.checksum || (await info(target.remote)).originalFileName != p.name) {
-      throw const _Hold('Test identity mismatch. No delete.');
+    final before = await remote(target.remote, cardName: p.name);
+    if (!before.eligible || before.checksum != p.checksum) {
+      throw const _Hold('Test original changed or protected. No delete.');
     }
-    if (!before.trashed) {
-      final found = await channel.invokeListMethod<String>('existing', {
-        'ids': [target.local],
-      });
-      if (found == null || !await fullAccess()) {
-        throw const _Hold('Cannot verify the test card in Photos. Nothing changed.');
+    final found = await presence([target.local]);
+    if (found == null || !await fullAccess()) {
+      throw const _Hold('Cannot verify the test card in Photos. Nothing changed.');
+    }
+    check();
+    if (found[target.local] != true) {
+      final live = await remote(target.remote, cardName: p.name);
+      if (live != before) {
+        throw const _Hold('Server test card changed during the check. Nothing removed.');
       }
-      check();
-      if (!found.contains(target.local)) {
-        final live = await remote(target.remote);
-        if (live != before) {
-          throw const _Hold('Server test card changed during the check. Nothing removed.');
-        }
+      if (before.trashed) {
         throw const _Hold(
-          'The card is absent from active Photos and still live on the server. Recover just the card from Recently Deleted before testing server Trash.',
+          'No iOS removal receipt. Build 7 did not save one. Absence cannot unlock sync. '
+          'Recover only the labelled card in Apple Photos → Recently Deleted. Leave the server card in Trash, '
+          'then tap Check deletion and review just that card. If unavailable, forget the incomplete test and create a new card.',
         );
       }
+      throw const _Hold(
+        'The card is absent from active Photos and still live on the server. Recover just the card from Recently Deleted before testing server Trash.',
+      );
     }
     if (action == V5Action.trashCard) {
       if (before.trashed) {
@@ -388,12 +492,16 @@ class _Pass {
         throw const _Hold('Test cancelled.');
       }
       await requireTrash();
-      if (await remote(target.remote) != before) {
+      final phone = await localProof(target.local);
+      if (phone?.checksum != p.checksum ||
+          !await fullAccess() ||
+          await remote(target.remote, cardName: p.name) != before) {
         throw const _Hold('Test card changed. No delete.');
       }
+      check();
       await request(service.assets.delete([target.remote], false));
-      final after = await remote(target.remote);
-      if (!after.trashed || after.checksum != p.checksum) {
+      final after = await remote(target.remote, cardName: p.name);
+      if (!after.trashed || !after.eligible || after.checksum != p.checksum) {
         throw const _Hold('Waiting for server Trash. Recheck later.');
       }
       notes.add('Test card confirmed in server Trash. Now check deletion.');
@@ -402,17 +510,6 @@ class _Pass {
     if (!before.trashed) {
       throw const _Hold('The exact test card is still live on the server. No phone delete.');
     }
-    final outcome = await reviewPairs([target], 'Only the generated test card: ${p.name}');
-    if (outcome != V5Removal.removed) {
-      throw _Hold('Deletion test ${outcome.name}; latest sync remains locked.');
-    }
-    final finished = p.finish(outcome, await remote(target.remote));
-    if (!finished.passed || !sameAccount) {
-      throw const _Hold('Final check incomplete. Repeat the test with a new card.');
-    }
-    await Store.put(StoreKey.v5Proof, finished.encode());
-    notes.add(
-      'Passed: the test card is in server Trash and no longer in the active iPhone library. No real sync started.',
-    );
+    await reviewPairs([target], 'Only the generated test card: ${p.name}');
   }
 }

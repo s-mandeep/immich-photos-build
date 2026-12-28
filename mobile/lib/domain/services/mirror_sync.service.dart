@@ -59,14 +59,14 @@ extension _Mirror on _Pass {
     return {for (final it in data.entries) it.key: it.value as Map};
   }
 
-  Future<V5Local?> localProof(String id) async {
+  Future<V5Local?> localProof(String id, {String? cardName}) async {
     final snap = (await inspect([id]))[id];
     if (snap == null || snap['deletable'] != true) {
       return null;
     }
     try {
       return await withExport<V5Local?>(id, 32 * v5MiB, (file) async {
-        if (file.motion != null || file.modified != snap['modifiedMs']) {
+        if (file.motion != null || file.modified != snap['modifiedMs'] || cardName != null && file.name != cardName) {
           return null;
         }
         return (id: id, checksum: file.checksum, modifiedMs: file.modified, deletable: true);
@@ -76,55 +76,128 @@ extension _Mirror on _Pass {
     }
   }
 
-  Future<V5Removal> reviewPairs(List<V5Pair> pairs, String description) => checkedPhoneRemoval(
-    owner: user.id,
-    pairs: pairs,
-    current: () => current,
-    fullAccess: fullAccess,
-    readServer: remote,
-    readPhone: localProof,
-    confirm: () => confirm(
-      'Remove ${pairs.length} from this iPhone?',
-      '$description\n\nThe originals match server Trash. iOS will ask again and move them to Recently Deleted. Nothing will be purged.',
-      'Remove from iPhone',
-    ),
-    remove: (ids) => service.media.deleteAll(ids, reviewed: true),
-    existing: (ids) async => (await _Pass.channel.invokeListMethod<String>('existing', {'ids': ids}) ?? ids).toSet(),
-  );
+  Future<void> reviewPairs(List<V5Pair> pairs, String description, {_MirrorState? state}) async {
+    check();
+    final proof = V5SyncService.proof;
+    if (proof == null || proof.passed != (state != null)) {
+      throw const _Hold('Test or account changed. No review.');
+    }
+    final cardName = proof.passed ? null : proof.name;
+    bool allowed() =>
+        current && (!proof.passed || proof.pending != null || Store.get(StoreKey.mirrorServerDeletes, true));
+    final result = await checkedPhoneRemoval(
+      proof: proof,
+      pairs: pairs,
+      current: allowed,
+      fullAccess: fullAccess,
+      refreshAuthority: () async {
+        await authenticate(requireIdleQueue: false);
+        await requireTrash();
+      },
+      readServer: (id) => remote(id, cardName: cardName),
+      readPhone: (id) async {
+        if (proof.passed) {
+          final pair = pairs.singleWhere((p) => p.local == id);
+          final rows = await db.localAssetRepository.getByChecksum(pair.checksum);
+          if (rows.length != 1 || rows.single?.id != id) {
+            return null;
+          }
+        }
+        return localProof(id, cardName: cardName);
+      },
+      confirm: () => confirm(
+        'Remove ${pairs.length} from this iPhone?',
+        '$description\n\nThe originals match server Trash. iOS will ask again and move them to Recently Deleted. Nothing will be purged.',
+        'Remove from iPhone',
+      ),
+      remove: service.media.removeReviewed,
+      savePending: (next) async {
+        // Do not discard an exact acknowledgement just because iOS made the
+        // app inactive. Never overwrite a changed test or another user's row.
+        if (Store.tryGet(StoreKey.v5Proof) != proof.encode()) {
+          throw const _Hold('Test changed. Could not save the iOS receipt. Check Photos; do not repeat removal.');
+        }
+        try {
+          await Store.put(StoreKey.v5Proof, next.encode());
+        } catch (_) {
+          throw const _Hold('Could not save the iOS receipt. Check Photos; do not repeat removal.');
+        }
+        requiredProof = next.encode();
+        awaitingVerification = true;
+        progress('iOS receipt saved. Verifying only…');
+      },
+      presence: presence,
+    );
+    if (result.status != V5Removal.removed) {
+      if (state != null && result.status == V5Removal.declined && current) {
+        state.declined.addAll(pairs.map((p) => p.local));
+        await state.save();
+      }
+      throw _Hold('${result.reason}${proof.passed ? '' : ' Latest sync remains locked.'}');
+    }
+    check();
+    if (state == null) {
+      // A preference left on by an older build is not consent to start now.
+      await SettingsRepository.instance.write(.backupEnabled, false);
+    } else {
+      // These are index rows, not Photos operations. Do not remove a changed
+      // local row or a newly established pair while reconciling a receipt.
+      await db.transaction(() async {
+        for (final p in pairs) {
+          check();
+          final local = await db.localAssetRepository.getById(p.local);
+          if (local != null && local.checksum != p.checksum) {
+            throw const _Hold('Phone index changed. Review held.');
+          }
+          final old = state.pairs[p.local];
+          if (old != null && (old.remoteId != p.remote || old.checksum != p.checksum)) {
+            throw const _Hold('Pair changed. Review held.');
+          }
+          await db.localAssetRepository.deleteAssets([p.local]);
+          state.pairs.remove(p.local);
+          state.declined.remove(p.local);
+        }
+      });
+      check();
+      await state.save();
+    }
+    if (!await fullAccess()) {
+      throw const _Hold('Full Photos access lost at the final check.');
+    }
+    check();
+    await Store.put(StoreKey.v5Proof, result.verified!.encode());
+    awaitingVerification = false;
+    notes.add(
+      proof.passed
+          ? 'Phone review: ${pairs.length} removed. ${result.reason}'
+          : 'Passed: the exact test card is in server Trash and no longer in active Photos. Backup remains off. No real sync started.',
+    );
+  }
+
+  Future<String> _label(V5Pair pair) async {
+    final local = await db.localAssetRepository.getById(pair.local);
+    if (local == null || local.checksum != pair.checksum) {
+      throw const _Hold('Pair changed. Nothing removed from the phone.');
+    }
+    return '${local.name} · ${local.createdAt.toLocal().toString().substring(0, 19)}';
+  }
 
   Future<void> reviewBatch(_MirrorState state, List<V5Pair> pairs) async {
     if (pairs.isEmpty) {
       return;
     }
-    final labels = <String>[];
-    for (final p in pairs) {
-      final local = await db.localAssetRepository.getById(p.local);
-      if (local == null || local.checksum != p.checksum) {
-        throw const _Hold('Pair changed. Nothing removed from the phone.');
-      }
-      labels.add('${local.name} · ${local.createdAt.toLocal().toString().substring(0, 16)}');
+    final labels = [for (final pair in pairs) await _label(pair)];
+    if (labels.toSet().length != labels.length) {
+      throw const _Hold('Indistinguishable phone labels. Review one known pair at a time.');
     }
-    final status = await reviewPairs(pairs, labels.join('\n'));
-    final ids = pairs.map((p) => p.local).toList();
-    if (status == V5Removal.removed) {
-      await db.localAssetRepository.deleteAssets(ids);
-      for (final id in ids) {
-        state.pairs.remove(id);
-        state.declined.remove(id);
-      }
-    } else if (status == V5Removal.declined) {
-      state.declined.addAll(ids); // dismissal or OS cancellation does NOT mean Keep
-    }
-    if (sameAccount) {
-      await state.save();
-    }
-    notes.add('Phone review: ${pairs.length} ${status.name}.');
+    await reviewPairs(pairs, labels.join('\n'), state: state);
   }
 
   /// A deliberate in-app selection may trash only owned active server copies.
   /// Never delete locally on a failed request. Even a success needs a live
   /// per-pair server-trash readback and a separate iOS decision.
-  Future<void> trashSelection(List<String> ids, _MirrorState state) async {
+  Future<void> trashSelection(List<V5Selected> selection, _MirrorState state) async {
+    final ids = selection.map((a) => a.remote).toList(growable: false);
     if (ids.isEmpty || ids.length > v5DeleteLimit || ids.toSet().length != ids.length) {
       throw const _Hold('Select 1–5 distinct backed-up photos. No deletion.');
     }
@@ -132,16 +205,21 @@ extension _Mirror on _Pass {
     final items = <String, V5Remote>{};
     final paired = <V5Pair>[];
     final labels = <String>[];
-    for (final id in ids) {
+    for (final selected in selection) {
+      final id = selected.remote;
       final r = await remote(id);
-      if (!r.eligible || r.trashed || !validContentDigest(r.checksum)) {
+      if (!r.eligible ||
+          r.trashed ||
+          !validContentDigest(r.checksum) ||
+          r.checksum != selected.checksum ||
+          items.values.any((a) => a.checksum == r.checksum)) {
         throw const _Hold('Protected, edited, Live or already trashed item. No deletion.');
       }
       items[id] = r;
       labels.add((await info(id)).originalFileName);
       final rows = await db.localAssetRepository.getByChecksum(r.checksum);
-      if (rows.length > 1) {
-        throw const _Hold('Multiple matching phone copies. No deletion.');
+      if (rows.length > 1 || selected.local != null && (rows.isEmpty || rows.single?.id != selected.local)) {
+        throw const _Hold('Missing, changed or multiple matching phone copies. No deletion.');
       }
       if (rows.isNotEmpty && rows.single != null) {
         final local = rows.single!;
@@ -166,14 +244,22 @@ extension _Mirror on _Pass {
         throw const _Hold('Server selection changed. Stopped.');
       }
     }
+    for (final p in paired) {
+      final rows = await db.localAssetRepository.getByChecksum(p.checksum);
+      if (rows.length != 1 || rows.single?.id != p.local || (await localProof(p.local))?.checksum != p.checksum) {
+        throw const _Hold('Phone selection changed. No deletion.');
+      }
+    }
+    await authenticate(requireIdleQueue: false);
     check();
     await request(service.assets.delete(ids, false));
     for (final id in ids) {
       final after = await remote(id);
-      if (!after.trashed || after.checksum != items[id]!.checksum) {
+      if (!after.eligible || !after.trashed || after.checksum != items[id]!.checksum) {
         throw const _Hold('Trash not yet confirmed. Phone kept.');
       }
     }
+    check();
     await db.remoteAssetRepository.trash(ids);
     notes.add('Server Trash confirmed: ${ids.length}.');
     if (paired.isNotEmpty && Store.get(StoreKey.mirrorServerDeletes, true)) {
@@ -264,11 +350,28 @@ extension _Mirror on _Pass {
           if (snapshots[id]?['deletable'] == true)
             (local: id, remote: state.pairs[id]!.remoteId, checksum: state.pairs[id]!.checksum),
       ];
-      final batch = targets.take(v5DeleteLimit).toList();
-      notes.add(
-        '${pending.length} previously active pairs now in server Trash; ${batch.length} selected for verification.',
-      );
-      await reviewBatch(state, batch);
+      notes.add('${pending.length} previously active pairs now in server Trash.');
+      if (targets.isEmpty) {
+        notes.add('No eligible phone copies to review. First seen in Trash or missing pairs are never removed.');
+        return;
+      }
+      // An explicit in-app selection may contain several ids. A discovery
+      // pass has no selection: never preselect the first batch in server Trash.
+      var choice = 0;
+      if (pending.length > 1) {
+        final labels = [for (final pair in targets) await _label(pair)];
+        if (labels.toSet().length != labels.length) {
+          throw const _Hold('Multiple items have the same label and time. Nothing selected.');
+        }
+        check();
+        final index = await pick?.call(List.unmodifiable(labels));
+        if (index == null || index < 0 || index >= targets.length) {
+          throw const _Hold('No single photo selected. Phone unchanged.');
+        }
+        choice = index;
+      }
+      check();
+      await reviewBatch(state, [targets[choice]]);
       return;
     }
     if (plan.deleteOnPhone.isNotEmpty) {

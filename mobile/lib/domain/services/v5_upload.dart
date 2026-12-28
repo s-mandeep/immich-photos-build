@@ -118,7 +118,7 @@ extension _Upload on _Pass {
 
   /// Check each upload against a fresh owned server readback. A dropped response
   /// ends the pass. The next tap asks bulk-upload-check before sending any bytes.
-  Future<String> send(String id, _Export primary, {String? testName}) async {
+  Future<String> send(String id, _Export primary, {String? testName, bool requireExisting = false}) async {
     String timestamp(int ms) => DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toIso8601String();
     Future<String> post(_Resource part, {String? motionId, bool hidden = false}) async {
       check();
@@ -161,6 +161,9 @@ extension _Upload on _Pass {
     }
 
     final existing = await duplicate(primary);
+    if (requireExisting && existing == null) {
+      throw const _Hold('Previous server copy not confirmed. No replacement upload.');
+    }
     String? motionId;
     final motion = primary.motion;
     if (motion != null && existing == null) {
@@ -190,6 +193,159 @@ extension _Upload on _Pass {
       }
     }
     return remoteId;
+  }
+
+  /// A separate, opt-in rehearsal. No general candidate queue, global mirror,
+  /// album creation, favourite updates, automatic hand-off or Trash action.
+  Future<({String album, String name, String first, String second})> trialMembers() async {
+    check();
+    final selected = await db
+        .customSelect(
+          'SELECT id, name, is_ios_shared_album FROM local_album_entity WHERE backup_selection = ?1 LIMIT 2',
+          variables: [Variable.withInt(BackupSelection.selected.index)],
+        )
+        .get();
+    const hold = _Hold('Select only one regular album containing exactly two non-excluded, ordinary still photos.');
+    if (selected.length != 1 || selected.single.read<bool>('is_ios_shared_album')) {
+      throw hold;
+    }
+    final album = selected.single.read<String>('id');
+    final name = selected.single.read<String>('name');
+    final rows = await db
+        .customSelect(
+          '''
+      SELECT a.asset_id FROM local_album_asset_entity a WHERE a.album_id = ?1
+      AND NOT EXISTS (SELECT 1 FROM local_album_asset_entity b JOIN local_album_entity c ON c.id = b.album_id
+        WHERE b.asset_id = a.asset_id AND c.backup_selection = ?2)
+      ORDER BY a.asset_id LIMIT 3''',
+          variables: [Variable.withString(album), Variable.withInt(BackupSelection.excluded.index)],
+        )
+        .get();
+    if (rows.length != 2) {
+      throw hold;
+    }
+    final ids = rows.map((r) => r.read<String>('asset_id')).toList();
+    check();
+    List<String>? members;
+    try {
+      members = await _Pass.channel.invokeListMethod<String>('v5TrialMembers', {'album': album, 'name': name});
+    } on PlatformException {
+      throw hold;
+    }
+    if (members == null || members.length != 2 || !members.toSet().containsAll(ids)) {
+      throw hold;
+    }
+    return (album: album, name: name, first: ids.first, second: ids.last);
+  }
+
+  Future<void> uploadTrial(_MirrorState state) async {
+    final group = await trialMembers();
+    final now = DateTime.now();
+    final cutoff = v5Cutoff(now, Store.get(StoreKey.backupFromDateMs, 0));
+    final budget = V5Budget(await byteLimit());
+    final planned = <String, ({String name, String checksum, int modified, bool requireExisting})>{};
+    for (final id in [group.first, group.second]) {
+      final row = await (db.select(db.localAssetEntity)..where((r) => r.id.equals(id))).getSingleOrNull();
+      final snap = (await inspect([id]))[id];
+      if (row == null || snap?['deletable'] != true || !budget.takeAttempt()) {
+        throw const _Hold('Both originals must be available, unedited and eligible for review.');
+      }
+      await withExport(id, budget.bytesLeft.clamp(0, 32 * v5MiB), (file) async {
+        if (file.motion != null ||
+            file.video ||
+            file.modified != snap!['modifiedMs'] ||
+            file.name.startsWith('IMMICH-V5-TEST-') ||
+            file.checksum == V5SyncService.proof?.checksum ||
+            file.created < cutoff.millisecondsSinceEpoch ||
+            file.created > now.millisecondsSinceEpoch ||
+            row.checksum != null && row.checksum != file.checksum ||
+            planned.values.any((p) => p.checksum == file.checksum || p.name == file.name) ||
+            !budget.reserve(file.bytes)) {
+          throw const _Hold('Use two different, unchanged still photos within the selected date and space limits.');
+        }
+        final matches = await db.localAssetRepository.getByChecksum(file.checksum);
+        if (matches.any((m) => m?.id != id)) {
+          throw const _Hold('Multiple matching phone originals. No trial.');
+        }
+        planned[id] = (
+          name: file.name,
+          checksum: file.checksum,
+          modified: file.modified,
+          requireExisting: row.previousChecksum == file.checksum || state.pairs[id]?.checksum == file.checksum,
+        );
+      });
+    }
+    check();
+    if (await confirm(
+          'Verify only these two photos?',
+          '${group.name}\n${planned.values.map((p) => p.name).join('\n')}\n\nCheck or upload just these originals. No other uploads, album changes, favourite sync or deletions.',
+          'Verify these two',
+        ) !=
+        true) {
+      throw const _Hold('No trial requested.');
+    }
+    final active = <V5Pair>[];
+    for (final entry in planned.entries) {
+      final id = entry.key;
+      final expected = entry.value;
+      await authenticate(requireIdleQueue: true);
+      if (await trialMembers() != group || v5Cutoff(now, Store.get(StoreKey.backupFromDateMs, 0)) != cutoff) {
+        throw const _Hold('Trial selection changed. Stopped.');
+      }
+      final room = await byteLimit();
+      await withExport(id, room.clamp(0, 32 * v5MiB), (file) async {
+        if (file.checksum != expected.checksum ||
+            file.name != expected.name ||
+            file.modified != expected.modified ||
+            file.motion != null ||
+            file.video) {
+          throw const _Hold('A selected original changed. Stopped.');
+        }
+        final remoteId = await send(id, file, requireExisting: expected.requireExisting);
+        final verified = await remote(remoteId);
+        final snap = (await inspect([id]))[id];
+        if (verified.trashed ||
+            !verified.eligible ||
+            verified.checksum != file.checksum ||
+            snap?['modifiedMs'] != expected.modified ||
+            snap?['deletable'] != true) {
+          throw const _Hold('Trial pair changed. Not ready for review.');
+        }
+        check();
+        await db.localAssetRepository.updateHashes({id: file.checksum});
+        await db.localAssetRepository.updatePreviousChecksum(id, file.checksum);
+        active.add((local: id, remote: remoteId, checksum: file.checksum));
+        notes.add('Original ${active.length} of 2 confirmed on server.');
+      });
+    }
+    await refresh();
+    for (final p in active) {
+      final rows = await db
+          .customSelect(
+            'SELECT * FROM ($v5PairsSql) WHERE checksum = ?2',
+            variables: [Variable.withString(user.id), Variable.withString(p.checksum)],
+          )
+          .get();
+      if (rows.length != 1 ||
+          rows.single.read<String>('local_id') != p.local ||
+          rows.single.read<String>('remote_id') != p.remote ||
+          rows.single.read<bool>('trashed')) {
+        throw const _Hold('Wait for the exact pairs to appear in the index. Do not trash either copy yet.');
+      }
+      final item = await remote(p.remote);
+      if (!item.eligible || item.trashed || item.checksum != p.checksum) {
+        throw const _Hold('Trial pair changed.');
+      }
+      state.pairs[p.local] = MirrorPair(
+        localId: p.local,
+        remoteId: p.remote,
+        checksum: p.checksum,
+        favorite: rows.single.read<bool>('local_fav') && rows.single.read<bool>('remote_fav'),
+      );
+    }
+    check();
+    await state.save();
+    notes.add('Two active pairs verified. Backup remains off. Review each separately; never empty either trash.');
   }
 
   Future<void> uploadLatest(_MirrorState state) async {
